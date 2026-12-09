@@ -10,6 +10,9 @@ struct ChartCtx {
     var usageSamples: [TimedSample] = []
     var weeklySamples: [TimedSample] = []
     var records: [UsageRecord] = []
+    /// True while the app's first read of the usage history is still running (see
+    /// UsageEngine.historyLoading). Set after the context is built, so it is not an init argument.
+    var historyLoading: Bool = false
     var sessionPct: Double = 0
     var weeklyPct: Double = 0
     var sessionResetAt: Date? = nil
@@ -52,6 +55,12 @@ struct ChartCtx {
     var truncation: ChatTruncation = .middle
     var hiddenSeries: Set<String> = []
     var onToggleSeries: (String) -> Void = { _ in }
+    /// The 15-second clock reading at the moment this context was built.
+    ///
+    /// Only ChartBodyView's Equatable reads it: two contexts built inside the same 15 seconds from
+    /// the same data draw the same chart, so the second need not be drawn. Chart bodies keep
+    /// reading `tick`, the clock as it is when they run.
+    var stamp: Date = ChartCtx.clock15()
     /// Window start, clamped to the earliest sample for the "all time" sentinel.
     ///
     /// Never later than half an hour ago, whatever the data says. Every chart builds its x-domain
@@ -80,7 +89,8 @@ struct ChartCtx {
     /// cache keyed on the window can never hit. Moving a mouse across a chart re-renders it dozens
     /// of times a second. Fifteen seconds of staleness is invisible on an hour-wide plot and turns
     /// all of those renders into one piece of work.
-    var tick: Date {
+    var tick: Date { ChartCtx.clock15() }
+    static func clock15() -> Date {
         Date(timeIntervalSinceReferenceDate:
                 (Date().timeIntervalSinceReferenceDate / 15).rounded(.down) * 15)
     }
@@ -92,6 +102,11 @@ struct ChartCtx {
     /// A copy with the plan's "no session limit" flag set. Lets a caller that builds a context
     /// from fixed sample data still say which plan the charts are being drawn for.
     func with(sessionLimitAbsent: Bool) -> ChartCtx { var c = self; c.sessionLimitAbsent = sessionLimitAbsent; return c }
+
+    /// The line a history chart shows when it has nothing to draw. During the first read of the
+    /// history that is "not read yet", which is a different fact from "no usage", so it gets the
+    /// same words the Insights window uses while it loads.
+    func emptyText(_ text: String) -> String { historyLoading ? "Reading your usage history" : text }
 
     var dataKey: String {
         "\(records.count)|\(records.first?.date.timeIntervalSince1970 ?? 0)"
@@ -201,11 +216,89 @@ struct ChartBodyView: View {
 /// plotH is the test rather than `frozen` because plotH is the only thing about a chart that a
 /// drag changes, and gating on `frozen` charged for a relayout that could not produce a different
 /// chart: the frame that re-freezes after a settle proposes the very height the settle just laid
-/// out at, and re-running the body there cost ~25ms of the ~90ms worst frame for nothing. Outside
-/// a gesture nothing compares equal, so every ordinary render is a real one.
+/// out at, and re-running the body there cost ~25ms of the ~90ms worst frame for nothing.
+///
+/// Outside a gesture a chart is the same view when everything it draws from is the same: the
+/// same data, colours, sizes and options, built inside the same 15 seconds of the chart clock.
+///
+/// It used to be that outside a gesture nothing compared equal, so every render of the card was a
+/// real one for every chart on it. The card renders whenever anything it shows changes, every two
+/// seconds while a chat is writing, and almost none of those renders change a chart. Each one
+/// still cost a Swift Charts layout per chart, and something much larger: on redrawing ANY chart
+/// (or Canvas) the system puts a fixed pool of drawing surfaces into use, about 250 MB, and hands
+/// it back a second or so later. A test app holding one bare line chart, redrawn once a second,
+/// shows exactly the same thing; the chart's size and contents make no difference, and re-running
+/// a body that produces an identical chart still pays it. So an open card's memory swung between
+/// about 100 and 350 MB every second or two. The only way not to pay is not to redraw a chart
+/// that has not changed, which is what this decides.
+///
+/// A chart reads the clock as well as its data, which is why the clock is part of the test: the
+/// first render after the 15-second clock moves is always a real one, as before. And a chart that
+/// reads the REAL clock (see `readsWallClock`) is never skipped at all.
 extension ChartBodyView: Equatable {
     static func == (a: ChartBodyView, b: ChartBodyView) -> Bool {
-        a.kind == b.kind && a.ctx.resizing && b.ctx.resizing && a.ctx.plotH == b.ctx.plotH
+        guard a.kind == b.kind else { return false }
+        // Mid-gesture, or entering or leaving one: the rule above, untouched.
+        if a.ctx.resizing || b.ctx.resizing {
+            return a.ctx.resizing && b.ctx.resizing && a.ctx.plotH == b.ctx.plotH
+        }
+        if a.kind.readsWallClock { return false }
+        return a.ctx.drawsTheSame(as: b.ctx, for: a.kind)
+    }
+}
+
+extension ChartKind {
+    /// The charts whose bodies read the real clock instead of the 15-second chart clock: the two
+    /// burndowns (their "now" marker and their forecast time move with it) and three that mark
+    /// the current hour or day. Between two renders their drawing can differ although nothing
+    /// they were handed has changed, so they are drawn on every render, exactly as before.
+    ///
+    /// That has a price on a card that shows one: every render of the card redraws that chart,
+    /// and one redrawn chart is enough to bring the whole surface pool into use. Moving a chart
+    /// off this list makes it follow the 15-second clock like the rest (its marker and forecast
+    /// would then be up to 15 seconds behind); that is a change in behaviour and was left alone.
+    /// run-chartdata-tests.sh checks this list against the source too.
+    var readsWallClock: Bool {
+        self == .sessionBurndown || self == .weekBurndown || self == .hourProfile || self == .weekdayProfile || self == .sessionBlocks
+    }
+    /// The charts that draw from the burn-rate samples or the live rate. Those two change every
+    /// couple of seconds while a chat is writing, so a chart that reads neither must not be
+    /// redrawn because they moved. run-chartdata-tests.sh checks this list against the source.
+    var readsBurnRate: Bool { self == .burnLine || self == .burnSteps || self == .burnHistogram }
+    /// The one chart that marks which chats are live and shortens their names the reader's way.
+    var readsLiveChats: Bool { self == .topChats }
+}
+
+extension ChartCtx {
+    /// Would a chart of this kind, drawn from `o`, come out the same as one drawn from this?
+    ///
+    /// Every input is compared except the two a chart cannot be drawn differently by: the series
+    /// toggle (an action, not a value) and `resizing` (ChartBodyView handles the gesture itself).
+    /// Records are compared by the same fingerprint the roll-up cache is keyed on, see `dataKey`.
+    /// When in doubt this must answer false: a wasted redraw costs a little, a skipped one that
+    /// was needed leaves a stale chart on screen.
+    func drawsTheSame(as o: ChartCtx, for kind: ChartKind) -> Bool {
+        guard stamp == o.stamp, plotH == o.plotH, frozen == o.frozen, style == o.style else { return false }
+        guard window == o.window, days == o.days, hover == o.hover, preview == o.preview else { return false }
+        guard sessionLimitAbsent == o.sessionLimitAbsent, hiddenSeries == o.hiddenSeries else { return false }
+        // A first read that finds no usage at all leaves the record list as empty as it was, so
+        // without this the chart would keep its "reading" line for good.
+        guard historyLoading == o.historyLoading else { return false }
+        guard sessionPct == o.sessionPct, weeklyPct == o.weeklyPct else { return false }
+        guard sessionResetAt == o.sessionResetAt, weeklyResetAt == o.weeklyResetAt else { return false }
+        guard accent == o.accent, secondary == o.secondary, p == o.p else { return false }
+        guard modelLimits == o.modelLimits else { return false }
+        guard records.count == o.records.count, records.first?.date == o.records.first?.date,
+              records.last?.date == o.records.last?.date else { return false }
+        guard usageSamples == o.usageSamples, weeklySamples == o.weeklySamples else { return false }
+        if kind.readsBurnRate {
+            guard currentRate == o.currentRate, burnSamples == o.burnSamples else { return false }
+        }
+        if kind.readsLiveChats {
+            guard truncation == o.truncation, activeStreams.count == o.activeStreams.count else { return false }
+            for (x, y) in zip(activeStreams, o.activeStreams) where x != y { return false }
+        }
+        return true
     }
 }
 
@@ -480,7 +573,7 @@ struct VolumeBarsChart: View {
         let per = now.timeIntervalSince(lower) / Double(n)
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 Chart {
                     // RectangleMark, not BarMark: on a continuous Date scale BarMark collapses to zero
@@ -537,7 +630,7 @@ struct CumulativeChart: View {
         let total = pts.last?.v ?? 0
         return VStack(alignment: .leading, spacing: 5) {
             if total == 0 {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(pts) { b in
@@ -969,7 +1062,7 @@ struct ByModelChart: View {
         let selRects = sel.flatMap { d in rects.filter { $0.t0 <= d && $0.t1 >= d } } ?? []
         return VStack(alignment: .leading, spacing: 5) {
             if total == 0 {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 Chart {
                     // Explicitly-bounded rectangles: BarMark stacking on a continuous Date scale draws
@@ -1047,7 +1140,7 @@ struct ByProjectChart: View {
             : "\u{00B7} across \(rows.count) project\(rows.count == 1 ? "" : "s")"
         return VStack(alignment: .leading, spacing: 5) {
             if rows.isEmpty {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 // Plain rows, built the way ModelCapsChart and TopChatsChart are. As a Swift Charts bar
                 // chart the longest bar's value label landed on top of its own bar and the last row
@@ -1128,7 +1221,7 @@ struct CostPerDayChart: View {
         let total = rows.reduce(0) { $0 + $1.v }
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No spend in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No spend in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(rows) { r in
@@ -1183,7 +1276,7 @@ struct HourProfileChart: View {
         let thisHour = Calendar.current.component(.hour, from: Date())
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No usage in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     // Explicit bounds: a numeric x scale gives BarMark no step to infer, so it would
@@ -1242,7 +1335,7 @@ struct DayHeatmapChart: View {
         let dayLabels = cells.filter { $0.hour == 0 }.map(\.dayLabel)
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No usage in the last \(days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in the last \(days) days"), p, height: ctx.plotH)
             } else {
                 GeometryReader { geo in
                     let cols = 24, rows = days

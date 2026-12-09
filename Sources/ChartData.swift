@@ -69,11 +69,22 @@ func modelWeekShareSeries(records: [UsageRecord], weeklyPct: Double,
     let weekStart = known.map { $0.addingTimeInterval(-7 * 86_400) }
         ?? now.addingTimeInterval(-7 * 86_400)
 
+    // A week of records names a handful of models, and working out a family lowercases the name
+    // and searches it four times. Doing that for every record, twice, was the most expensive thing
+    // left in this chart with a long history; each distinct name is now worked out once.
+    var familyOf: [String: String] = [:]
+    func family(_ model: String) -> String {
+        if let known = familyOf[model] { return known }
+        let f = modelFamily(model)
+        familyOf[model] = f
+        return f
+    }
+
     // Split deliberately: as one chained filter+sort the Swift type-checker times out.
     var rows: [UsageRecord] = []
     // Records whose model could not be identified come back from modelFamily as "Other", and an
     // "Other" line in a legend of real model names is noise wearing a label.
-    for r in records where r.date >= weekStart && r.date <= now && modelFamily(r.model) != "Other" {
+    for r in records where r.date >= weekStart && r.date <= now && family(r.model) != "Other" {
         rows.append(r)
     }
     rows.sort { $0.date < $1.date }
@@ -87,7 +98,7 @@ func modelWeekShareSeries(records: [UsageRecord], weeklyPct: Double,
     var series: [String: [TimedSample]] = [:]
     var families: [String] = []
     for r in rows {
-        let fam = modelFamily(r.model)
+        let fam = family(r.model)
         if series[fam] == nil {
             // Two zeros, not one: at the window's opening and again just before this model's first
             // record. With a single anchor the curve interpolates smoothly from the boundary to

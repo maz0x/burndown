@@ -1,6 +1,6 @@
 import AppKit
 
-struct GlyphData {
+struct GlyphData: Equatable {
     var pct: Double          // primary usage 0…1
     var pctText: String      // "46%"
     var primary: NSColor
@@ -1393,5 +1393,110 @@ enum MenuBarRenderer {
             l1.draw(at: NSPoint(x: 0, y: ceil(s2.height) - 2), withAttributes: big)
             l2.draw(at: NSPoint(x: 0, y: 0), withAttributes: small)
         }
+    }
+}
+
+// MARK: - Frames that are the same picture
+
+extension MenuBarRenderer {
+    /// The inputs that move with the animation clock, tick by tick, and not with the data.
+    enum ClockInput: String, CaseIterable { case phase, needle, heat, flare, beacon, rollPhase }
+
+    /// Which clock inputs a style's picture is drawn from, for the styles where that is known.
+    /// nil for the fire family and Beacon: their picture moves with the clock, and they are drawn
+    /// on every tick exactly as before.
+    ///
+    /// The animator ticks 10 to 30 times a second while tokens flow, and every tick drew the menu
+    /// bar item again. For a style like Pulse (a number and a line of the recent burn rate) the
+    /// picture only changes when the data does, every couple of seconds, so most of those ticks
+    /// drew and handed to the window server a picture identical to the one already there. That
+    /// was the largest single cost left in the app while a chat ran.
+    ///
+    /// The table is not taken on trust: CUB_GLYPH_SELFTEST draws every style with each clock
+    /// input changed on its own and fails if a picture moves with an input this says it ignores.
+    static func clockInputs(_ style: MenuBarStyle) -> Set<ClockInput>? {
+        switch style {
+        case .pulse, .burn, .bars: return []
+        case .pace, .signal, .ember, .comet: return [.needle]
+        case .roll: return [.rollPhase]
+        default: return nil
+        }
+    }
+
+    /// Everything a style's picture is made from, with the clock inputs it ignores set aside, so
+    /// two ticks with equal keys are the same picture. nil when no such claim is made for the style.
+    static func stillKey(style: MenuBarStyle, _ g: GlyphData) -> GlyphData? {
+        guard let reads = clockInputs(style) else { return nil }
+        var k = g
+        if !reads.contains(.phase) { k.phase = 0 }
+        if !reads.contains(.needle) { k.needle = 0 }
+        if !reads.contains(.heat) { k.heat = 0 }
+        if !reads.contains(.flare) { k.flare = 0 }
+        if !reads.contains(.beacon) { k.beacon = 0 }
+        if !reads.contains(.rollPhase) { k.rollPhase = 1 }
+        return k
+    }
+
+    /// QA (CUB_GLYPH_SELFTEST): draw every style with each clock input changed on its own, over
+    /// a spread of readings, and report which inputs moved the picture. A style whose picture
+    /// moves with an input that `clockInputs` says it ignores is a FAIL: the app would then leave
+    /// a stale picture in the menu bar.
+    static func stillSelfTest() -> String {
+        func bytes(_ style: MenuBarStyle, _ g: GlyphData) -> Data { image(style: style, g).tiffRepresentation ?? Data() }
+        var bases: [GlyphData] = []
+        for active in [false, true] {
+            for both in [false, true] {
+                for (i, tier) in BurnTier.allCases.enumerated() {
+                    var g = GlyphData(pct: 0.07 + 0.15 * Double(i), pctText: "\(7 + 15 * i)%", primary: .systemOrange,
+                                      secFrac: 0.3 + 0.1 * Double(i), secText: both ? "41%" : "2h10m", secondary: .systemTeal,
+                                      pLabel: both ? "S" : "", sLabel: both ? "W" : "")
+                    g.hasSecondary = both; g.active = active; g.tier = tier
+                    g.tokText = "\u{2248}3.\(i)M"; g.rollFrom = "\u{2248}2.\(i)M"
+                    g.spark = (0..<28).map { 0.5 + 0.5 * sin(Double($0 + i) * 0.7) }
+                    g.redline = i >= 4 ? 0.8 : 0
+                    g.weekLeftText = "3d 4h"
+                    g.phase = 3.21; g.needle = 0.42; g.heat = 0.5; g.flare = 0.3; g.beacon = 0.4; g.rollPhase = 0.6
+                    bases.append(g)
+                }
+            }
+        }
+        let trials: [(ClockInput, [(inout GlyphData) -> Void])] = [
+            (.phase, [{ $0.phase = 0 }, { $0.phase = 11.87 }, { $0.phase = 123.456 }]),
+            (.needle, [{ $0.needle = 0 }, { $0.needle = 0.93 }]),
+            (.heat, [{ $0.heat = 0.15 }, { $0.heat = 1 }]),
+            (.flare, [{ $0.flare = 0 }, { $0.flare = 1 }]),
+            (.beacon, [{ $0.beacon = 0 }, { $0.beacon = 1 }]),
+            (.rollPhase, [{ $0.rollPhase = 1 }, { $0.rollPhase = 0.2 }]),
+        ]
+        var lines: [String] = []
+        var failed = 0, claimed = 0
+        for style in MenuBarStyle.allCases {
+            var moved = Set<ClockInput>()
+            var keyBroken = false
+            for base in bases {
+                let reference = bytes(style, base)
+                for (input, changes) in trials {
+                    for change in changes {
+                        var g = base; change(&g)
+                        let same = bytes(style, g) == reference
+                        if !same { moved.insert(input) }
+                        // The rule the app uses: equal keys must mean equal pictures.
+                        if let a = stillKey(style: style, base), let b = stillKey(style: style, g), a == b, !same { keyBroken = true }
+                    }
+                }
+            }
+            let names = moved.map(\.rawValue).sorted().joined(separator: ",")
+            if let says = clockInputs(style) {
+                claimed += 1
+                let wrong = !moved.isSubset(of: says) || keyBroken
+                if wrong { failed += 1 }
+                lines.append("\(style.rawValue): skips identical frames; drawn from [\(says.map(\.rawValue).sorted().joined(separator: ","))], "
+                             + "moved with [\(names)] -> \(wrong ? "FAIL" : "ok")")
+            } else {
+                lines.append("\(style.rawValue): drawn on every tick; moved with [\(names)]")
+            }
+        }
+        lines.append("styles=\(MenuBarStyle.allCases.count) skipping=\(claimed) pictures per style=\(bases.count * 14) -> \(failed == 0 ? "PASS" : "FAIL")")
+        return lines.joined(separator: "\n")
     }
 }

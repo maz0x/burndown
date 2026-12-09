@@ -535,6 +535,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     private var burnClock = BurnClock()        // the One Pulse clock: elapsed + tier + breath
     private var lastAnimUptime: TimeInterval = 0   // monotonic, for real-dt frame advance (adaptive rate)
     private var glyphLayer: CALayer?          // the menu-bar glyph, driven via CA (never button.image)
+    /// Everything the menu bar picture now showing was drawn from, for the styles where a frame
+    /// that would be the same picture is skipped (see updateStatusItem). nil for the other styles.
+    private struct GlyphFrame: Equatable {
+        let data: GlyphData
+        let style: MenuBarStyle
+        let template: Bool
+        let appAppearance: String, barAppearance: String
+        let scale: CGFloat
+        let bounds: NSSize
+    }
+    private var lastGlyphFrame: GlyphFrame?
     private var lastTideUptime: TimeInterval = 0   // the full-width tide redraws at its own slow cap
     private var displayHeat: Double = BurnTier.idle.heat   // lerps toward tier.heat at 0.06/frame
     private var beaconClock = BeaconClock()    // Beacon's wink: a 3-5s timer, advanced off animPhase
@@ -616,13 +627,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         // QA (CUB_OPEN_POPOVER=1): open the card and PIN it open (menuPinAlways suppresses the
         // outside-click close), so its steady-state cost can be profiled with `top`/`sample`.
+        //
+        // Two optional knobs, so the card can be measured on a SETTLED app instead of during
+        // launch, when the first scans are still running and every number is inflated:
+        //   CUB_OPEN_POPOVER_DELAY=<seconds>  wait this long before opening (default 1.5)
+        //   CUB_OPEN_POPOVER_HOLD=<seconds>   close it again after this long, then open it once
+        //                                     more after the same pause (open, closed, open: the
+        //                                     three states a memory reading has to compare)
         if menuProfileRun {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.togglePopover() }
+            let env = ProcessInfo.processInfo.environment
+            let qaDelay = max(0, Double(env["CUB_OPEN_POPOVER_DELAY"] ?? "") ?? 1.5)
+            DispatchQueue.main.asyncAfter(deadline: .now() + qaDelay) { [weak self] in self?.togglePopover() }
+            if let qaHold = Double(env["CUB_OPEN_POPOVER_HOLD"] ?? ""), qaHold > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + qaDelay + qaHold) { [weak self] in self?.togglePopover() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + qaDelay + qaHold * 2) { [weak self] in self?.togglePopover() }
+            }
             // Prove the height ceiling holds, in the ONLY place it can be proved: the real card
             // with real settings on a real screen. Prints the card's content height beside the
             // ceiling it must respect, so a regression is a failed comparison and not a squint at
             // a screenshot.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + qaDelay + 2) { [weak self] in
                 guard let self else { return }
                 let vis = Double(self.statusItem.button?.window?.screen?.visibleFrame.height
                                  ?? NSScreen.main?.visibleFrame.height ?? 0)
@@ -1986,6 +2010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         // Activate so Core Animation runs the card at full frame rate (accessory apps get
         // throttled animations while inactive).
         NSApp.activate(ignoringOtherApps: true)
+        // The card is being opened: if it has no numbers for want of a sign-in, look for one now.
+        engine.userIsLooking()
         let panel = KeyablePanel(contentViewController: makeMenuHost())
         panel.styleMask = [.borderless, .nonactivatingPanel]
         // Renaming a chat needs key input, and SwiftUI TAP GESTURES need the window to be ABLE to
@@ -2168,6 +2194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         // allows it. It used to force a fetch on every open, past the interval and past a 429
         // backoff, which made opening a window one more way to get rate limited.
         engine.logPlanFields()
+        engine.userIsLooking()   // no sign-in in use: look for one now (it does its own fetch then)
         engine.fetchLive()
         NSApp.activate(ignoringOtherApps: true)
         accountWindow?.makeKeyAndOrderFront(nil)
@@ -2714,12 +2741,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         // Brand-new install with nothing to show: a quiet "--" instead of a burning "0%", so the
         // glyph never claims a live zero it cannot know. Any real data (an estimate
         // from local logs counts) flips it back to numbers.
-        if !engine.isSignedIn(), s.sessionPct == 0, s.weeklyPct == 0, !liveActivity.active {
+        if s.sessionPct == 0, s.weeklyPct == 0, !liveActivity.active, !engine.isSignedIn() {
             g.pctText = settings.menuBarStyle == .flame ? "" : "--"
             button.toolTip = "Burndown: nothing to measure yet. Click to connect or just start using Claude."
         } else {
             button.toolTip = nil
         }
+        // The same picture as the one already in the menu bar: leave it there. Only for the styles
+        // whose picture does not move with the animation clock (MenuBarRenderer.clockInputs), and
+        // only while a picture is actually up.
+        let frame = MenuBarRenderer.stillKey(style: settings.menuBarStyle, g).map {
+            GlyphFrame(data: $0, style: settings.menuBarStyle, template: template,
+                       appAppearance: NSApp.effectiveAppearance.name.rawValue,
+                       barAppearance: button.effectiveAppearance.name.rawValue,
+                       scale: button.window?.backingScaleFactor ?? 2, bounds: button.bounds.size)
+        }
+        if let frame, frame == lastGlyphFrame, template ? button.image != nil : glyphLayer?.contents != nil { return }
+        lastGlyphFrame = frame
         let img = MenuBarRenderer.image(style: settings.menuBarStyle, g, template: template)
         // Template mode ("None" colour) needs AppKit's automatic menu-bar tinting, which only happens
         // via button.image - it is a static, rarely-updating style, so the layout cost is irrelevant
@@ -3305,6 +3343,12 @@ if ProcessInfo.processInfo.environment["CUB_BENCH"] != nil {
 if ProcessInfo.processInfo.environment["CUB_SCAN_SELFTEST"] != nil {
     print(UsageEngine.scanSelfTest())
     exit(0)
+}
+// QA: check, by drawing, which menu bar styles may skip a frame that would be the same picture.
+if ProcessInfo.processInfo.environment["CUB_GLYPH_SELFTEST"] != nil {
+    let report = MenuBarRenderer.stillSelfTest()
+    print(report)
+    exit(report.hasSuffix("PASS") ? 0 : 1)
 }
 // QA: run the full-history scan headlessly and report what it found, so the Insights totals can be
 // checked against the logs without opening a window. Prints how many records were copies of a

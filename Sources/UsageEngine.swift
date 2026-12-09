@@ -8,11 +8,25 @@ import CryptoKit
 private struct Entry {
     let ts: Date
     let input, output, cache5m, cache1h, cacheRead: Int
-    let model: String
-    let project: String
-    let session: String
+    let model: SharedText
+    let project: SharedText
+    let session: SharedText
+    /// tokenCost(...) of the fields above, worked out once when the entry is made (at the merge,
+    /// from a price looked up once per model: see the model table beside the entry cache). It
+    /// used to be worked out on every read, and it is read several times per entry on every
+    /// refresh: the price lookup inside it (lowercase the model name, then search it) was most
+    /// of what a refresh spent its time on.
+    let cost: Double
     var freshTokens: Int { input + output + cache5m + cache1h }
-    var cost: Double { tokenCost(model: model, input: input, output: output, cache5m: cache5m, cache1h: cache1h, cacheRead: cacheRead) }
+}
+
+/// One usage line as the parser hands it back: what the line itself says, and nothing that
+/// belongs to the log it came from (its project and chat are the caller's to add).
+private struct ParsedUsage {
+    let ts: Date
+    let input, output, cache5m, cache1h, cacheRead: Int
+    let model: SharedText
+    var freshTokens: Int { input + output + cache5m + cache1h }
 }
 
 private struct Block { var start: Date; var lastTs: Date; var fresh: Int = 0; var cost: Double = 0 }
@@ -41,6 +55,14 @@ extension UsageEngine: @unchecked Sendable {}
 final class UsageEngine: ObservableObject {
     @Published var snapshot = UsageSnapshot()
     @Published var ready = false
+    /// True from the moment the first read of the usage history starts until it has delivered its
+    /// records. Until then `records` is empty because nothing has been read yet, not because
+    /// there was no usage, and a chart that says "No usage" in that minute is saying something
+    /// untrue. Never true again after the first read, and never true in a run that does not scan
+    /// (previews and QA renders set `records` themselves), so only the live app's first minute
+    /// changes.
+    @Published private(set) var historyLoading = false
+    private var historyDelivered = false
     @Published var refreshAnchor = Date()   // when the current refresh cycle started (drives the LIVE countdown)
     /// The refresh heartbeat GATE. Bumped ONLY when a refresh succeeded AND it actually
     /// changed what is displayed (a rendered numeral differs after rounding, or session/week moved
@@ -65,7 +87,15 @@ final class UsageEngine: ObservableObject {
     @Published var refreshPeriod: Double = 30   // current effective refresh interval (adapts to activity)
     // Normalized per-call usage records (last ~30d) + the active 5h block start, feeding the
     // attribution / per-project / history / export / recap features.
-    @Published var records: [UsageRecord] = []
+    @Published var records: [UsageRecord] = [] { didSet { recordsEdits &+= 1 } }
+    /// Counts every assignment to `records`, whoever makes it. The quick refresh uses it to know
+    /// whether the list is still the one it built last time. Main thread only, like `records`.
+    private var recordsEdits: UInt64 = 0
+    /// The merge the quick refresh last built `records` from, and `recordsEdits` right after it
+    /// assigned them. Main thread only.
+    private var lastQuickMerge: (stamp: MergeStamp, edits: UInt64)?
+    /// The blocks the quick refresh last built, and the merge they were built from. Main thread only.
+    private var lastQuickBlocks: (stamp: MergeStamp, blocks: [Block])?
     @Published var activeBlockStart: Date? = nil
     @Published var apiSpend = APISpend()     // developer API account spend (separate from the subscription)
     private var lastAPIFetch = Date(timeIntervalSince1970: 0)
@@ -183,12 +213,12 @@ final class UsageEngine: ObservableObject {
     func cliDump() {
         let now = Date()
         let entries = loadEntries(since: now.addingTimeInterval(-30 * 24 * 3600),
-                                  retain: now.addingTimeInterval(-30 * 24 * 3600))
+                                  retain: now.addingTimeInterval(-30 * 24 * 3600)).entries
         let blocks = Self.buildBlocks(entries)
         let activeStart = blocks.last.flatMap { now < $0.start.addingTimeInterval(FIVE_HOURS) ? $0.start : nil }
         let newCap = resolveCap(blocks: blocks, excludingStart: activeStart)
         let newWeekly = resolveWeeklyCap(entries: entries, now: now)
-        let snap = Self.computeSnapshot(entries: entries, cap: newCap, weeklyCap: newWeekly, now: now,
+        let snap = Self.computeSnapshot(entries: entries, blocks: blocks, cap: newCap, weeklyCap: newWeekly, now: now,
                                         weeklyResetAt: self.snapshot.weeklyResetAt)
         print(String(format: "session: $%.2f  (%ld fresh tokens)", snap.sessionCost, snap.sessionFresh))
         print(String(format: "weekly:  $%.2f  (%ld fresh tokens)", snap.weeklyCost, snap.weeklyFresh))
@@ -218,6 +248,7 @@ final class UsageEngine: ObservableObject {
         // while both walk a thousand logs. A scan already running will pick up anything newer.
         if fullScanInFlight { return }
         fullScanInFlight = true
+        if !historyDelivered && !historyLoading { historyLoading = true }
         // Read every piece of shared state on the caller's thread, the way quickRefresh does.
         // recordDays is written by the settings sink on main, and reading it from the background
         // closure is a plain unsynchronized cross-thread read of a value the user can change at any
@@ -227,13 +258,13 @@ final class UsageEngine: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let start = Date().addingTimeInterval(-Double(days) * 24 * 3600)
-            let entries = self.loadEntries(since: start, retain: start)
+            let entries = self.loadEntries(since: start, retain: start).entries
             let blocks = Self.buildBlocks(entries)
             let now = Date()
             let activeStart = blocks.last.flatMap { now < $0.start.addingTimeInterval(FIVE_HOURS) ? $0.start : nil }
             let newCap = self.resolveCap(blocks: blocks, excludingStart: activeStart)
             let newWeekly = self.resolveWeeklyCap(entries: entries, now: now)
-            let snap = Self.computeSnapshot(entries: entries, cap: newCap, weeklyCap: newWeekly, now: now,
+            let snap = Self.computeSnapshot(entries: entries, blocks: blocks, cap: newCap, weeklyCap: newWeekly, now: now,
                                             weeklyResetAt: prevWeeklyReset)
             DispatchQueue.main.async {
                 self.cap = newCap; self.weeklyCap = newWeekly
@@ -242,6 +273,8 @@ final class UsageEngine: ObservableObject {
                 self.records = Self.recordsFrom(entries)
                 self.activeBlockStart = activeStart
                 self.fullScanInFlight = false
+                self.historyDelivered = true
+                if self.historyLoading { self.historyLoading = false }
             }
         }
     }
@@ -260,29 +293,56 @@ final class UsageEngine: ObservableObject {
         // Read on the caller's thread, like everything else here: recordDays is written by the
         // settings sink on main. This is the cache's retention depth, NOT this scan's window.
         let retainDays = max(30, self.recordDays)
+        let lastMerge = self.lastQuickMerge
+        let lastBlocks = self.lastQuickBlocks
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let scanStart = Date().addingTimeInterval(-WEEK - FIVE_HOURS)
-            let entries = self.loadEntries(since: scanStart,
-                                           retain: Date().addingTimeInterval(-Double(retainDays) * 24 * 3600))
-            let snap = Self.computeSnapshot(entries: entries, cap: cap, weeklyCap: weeklyCap, now: Date(),
+            let (entries, stamp) = self.loadEntries(since: scanStart,
+                                                    retain: Date().addingTimeInterval(-Double(retainDays) * 24 * 3600),
+                                                    quick: true)
+            // The blocks are built once and used twice (the snapshot, then the active block's
+            // start). Each build sorts the whole week of entries, so the last build is kept and
+            // used again while the entries are the same ones (no log changed; see MergeStamp).
+            let sameBlocks = lastBlocks.map { stamp.sameEntries(as: $0.stamp) } ?? false
+            let blocks = sameBlocks ? lastBlocks!.blocks : Self.buildBlocks(entries)
+            let snap = Self.computeSnapshot(entries: entries, blocks: blocks, cap: cap, weeklyCap: weeklyCap, now: Date(),
                                             weeklyResetAt: prevWeeklyReset2)
             let now2 = Date()
-            let activeStart = Self.buildBlocks(entries).last.flatMap { now2 < $0.start.addingTimeInterval(FIVE_HOURS) ? $0.start : nil }
+            let activeStart = blocks.last.flatMap { now2 < $0.start.addingTimeInterval(FIVE_HOURS) ? $0.start : nil }
             // Built here, not on main. This maps a week of parsed entries into records, and it ran
             // inside the main-thread block below on every live tick: a couple of seconds apart,
             // forever, on the thread that also has to draw. The filter that follows it stays on
-            // main because it reads the published store, and one pass over that array is cheap
-            // next to building this one.
-            let fresh = Self.recordsFrom(entries)
+            // main because it reads the published store.
+            //
+            // Not built at all when this merge holds exactly the entries of the one the record
+            // list was last built from (no log changed, only the clock moved: most refreshes).
+            // The list it would produce is then the list already published; see MergeStamp.
+            let sameAsLast = lastMerge.map { stamp.sameEntries(as: $0.stamp) } ?? false
+            let fresh = sameAsLast ? nil : Self.recordsFrom(entries)
             DispatchQueue.main.async {
                 var s = snap; s.copyLive(from: self.snapshot)
                 self.snapshot = s; self.ready = true
-                // MERGE the fresh window into the record store instead of replacing it: the quick
-                // scan only covers ~7 days, and overwriting would snap every 14/30/90-day chart
-                // back to a week of data until the next deep scan.
-                let tail = self.records.filter { $0.date < scanStart }
-                self.records = tail + fresh
+                // The list is left alone only if nobody else has replaced it since this path built
+                // it (a deep scan finishing does, and so does a QA seed).
+                if fresh != nil || self.recordsEdits != lastMerge?.edits {
+                    // MERGE the fresh window into the record store instead of replacing it: the quick
+                    // scan only covers ~7 days, and overwriting would snap every 14/30/90-day chart
+                    // back to a week of data until the next deep scan.
+                    // Built at exactly the size needed. `filter` followed by `+` gave the same
+                    // list in the same order, but left the published list with up to twice the
+                    // room it used, for as long as it stayed published.
+                    let week = fresh ?? Self.recordsFrom(entries)
+                    var kept = 0
+                    for r in self.records where r.date < scanStart { kept += 1 }
+                    var merged: [UsageRecord] = []
+                    merged.reserveCapacity(kept + week.count)
+                    for r in self.records where r.date < scanStart { merged.append(r) }
+                    merged.append(contentsOf: week)
+                    self.records = merged
+                    self.lastQuickMerge = (stamp, self.recordsEdits)
+                }
+                if !sameBlocks { self.lastQuickBlocks = (stamp, blocks) }
                 self.activeBlockStart = activeStart
                 self.refreshInFlight = false
             }
@@ -455,9 +515,7 @@ final class UsageEngine: ObservableObject {
                 let canAppend = prior != nil && size >= prior!.size && size >= prior!.offset
                 let base = canAppend ? prior!.offset : 0
                 guard let h = try? FileHandle(forReadingFrom: url) else { return }
-                try? h.seek(toOffset: base)
-                let data = h.readDataToEndOfFile()
-                try? h.close()
+                defer { try? h.close() }
 
                 // The project and the title come from the head of the file, so they are only worth
                 // reading when this file has never been parsed before.
@@ -472,14 +530,13 @@ final class UsageEngine: ObservableObject {
                 let title = cachedTitle ?? Self.resolvedTitle(sid: sid, url: url)
                 foundTitles[sid] = title
 
-                let (items, consumed) = Self.parseUsageBytes(data, project: project, session: title,
-                                                             iso, isoNoFrac)
+                let (items, consumed) = Self.parseUsage(from: h, at: base, iso, isoNoFrac)
                 var recs = canAppend ? (prior?.records ?? []) : []
                 recs.append(contentsOf: items.map {
-                    CachedRecord(ts: $0.0.ts.timeIntervalSince1970, model: $0.0.model,
+                    CachedRecord(ts: $0.0.ts.timeIntervalSince1970, model: $0.0.model.text,
                                  input: $0.0.input, output: $0.0.output, cache5m: $0.0.cache5m,
                                  cache1h: $0.0.cache1h, cacheRead: $0.0.cacheRead,
-                                 key: ScanCache.keyHash($0.1))
+                                 key: $0.1)
                 })
                 next[path] = CachedFile(mod: mod, size: size, offset: base + consumed,
                                         project: project, title: title, records: recs)
@@ -527,6 +584,7 @@ final class UsageEngine: ObservableObject {
             var tokens = 0
             var cost = 0.0
             var maxTs = Date(timeIntervalSince1970: 0)
+            let projectText = SharedText(f.project), titleText = SharedText(f.title)   // once per log
             for r in f.records {
                 // key 0 means the line carried no message id, so there is nothing to match on and
                 // the row is kept. Dropping unidentifiable rows would lose real usage.
@@ -535,7 +593,7 @@ final class UsageEngine: ObservableObject {
                     seen.insert(r.key)
                 }
                 let date = Date(timeIntervalSince1970: r.ts)
-                let rec = UsageRecord(date: date, model: r.model, project: f.project, session: f.title,
+                let rec = UsageRecord(date: date, model: SharedText(r.model), project: projectText, session: titleText,
                                       input: r.input, output: r.output, cache5m: r.cache5m,
                                       cache1h: r.cache1h, cacheRead: r.cacheRead)
                 records.append(rec)
@@ -597,6 +655,7 @@ final class UsageEngine: ObservableObject {
             .appendingPathComponent(".config/burndown/token.json")
         // A click in a QA window must not delete the owner's real sign-in.
         if !Self.sandboxed { try? FileManager.default.removeItem(at: url) }
+        Self.forgetSignedIn()
         clearLiveBackoff()
         lastLiveFetch = Date(timeIntervalSince1970: 0)
         logPlanFields()                       // refresh the plan name from the credential too
@@ -611,8 +670,22 @@ final class UsageEngine: ObservableObject {
     private var pendingVerifier: String?
 
     /// Have we stored our own OAuth token (i.e., the user signed in)?
+    ///
+    /// The menu bar item asks this every time it is drawn, up to thirty times a second, and each
+    /// ask was a trip to the file system. The answer is now kept for a few seconds, and dropped
+    /// at once wherever this app writes or removes the token itself.
     func isSignedIn() -> Bool {
-        FileManager.default.fileExists(atPath: Self.tokenStore().path)
+        let now = ProcessInfo.processInfo.systemUptime
+        Self.signedInLock.lock(); defer { Self.signedInLock.unlock() }
+        if let m = Self.signedInMemo, now >= m.at, now - m.at < 3 { return m.value }
+        let v = FileManager.default.fileExists(atPath: Self.tokenStore().path)
+        Self.signedInMemo = (v, now)
+        return v
+    }
+    private static let signedInLock = NSLock()
+    private static var signedInMemo: (value: Bool, at: TimeInterval)?
+    private static func forgetSignedIn() {
+        signedInLock.lock(); signedInMemo = nil; signedInLock.unlock()
     }
 
     /// Forget the stored token and clear live data → back to the signed-out state. Also revokes the
@@ -624,6 +697,7 @@ final class UsageEngine: ObservableObject {
             try? FileManager.default.removeItem(at: Self.tokenStore())
             try? FileManager.default.removeItem(at: cacheURL)
         }
+        Self.forgetSignedIn()
         Self.cliBootstrapAllowed = false
         Self.truncateDebugLog()
         var s = snapshot
@@ -735,6 +809,32 @@ final class UsageEngine: ObservableObject {
     /// Reads the token file on call; never exposes the token itself.
     var tokenExpiry: Date? { Self.loadStored().map { Date(timeIntervalSince1970: $0.expMs / 1000) } }
 
+    /// When opening the card or the Account window last made the app look for a sign-in again.
+    private var lastSignInLook: Date?
+
+    /// The user has just opened the card or the Account window.
+    ///
+    /// When the numbers are missing because there is no usable sign-in, this looks at Claude
+    /// Code's credential again now. After that credential gave nothing usable it is otherwise
+    /// left alone for five minutes (FetchSchedule, "Sign-ins that cannot work"), and on macOS a
+    /// fresh Claude Code sign-in is invisible to the app in the meantime: it lives in the
+    /// Keychain, so there is no file whose date could give it away. A person who has just signed
+    /// in and opens the card to check should not be told "no sign-in" for five more minutes.
+    ///
+    /// Not a forced fetch: a refresh token the service rejected is still left alone, and a rate
+    /// limit backoff is still respected. "No token" means no request reached the usage service,
+    /// so the ordinary wait between fetches protects nothing here and is skipped once.
+    func userIsLooking() {
+        guard usageEnabled else { return }
+        let now = Date()
+        guard FetchSchedule.mayLookAgain(now: now, lastLook: lastSignInLook,
+                                         noToken: snapshot.liveError == "no token") else { return }
+        lastSignInLook = now
+        Self.noteEmptyBootstrap(false, credentialFile: nil)
+        if liveBackoffUntil == nil { lastLiveFetch = Date(timeIntervalSince1970: 0) }
+        fetchLive()
+    }
+
     func fetchLive(force: Bool = false, completion: ((Bool) -> Void)? = nil) {
         guard usageEnabled else { completion?(false); return }   // user has not opted into the live usage API
         // A QA run never sends a real request: it would spend the owner's rate limit with the
@@ -777,7 +877,7 @@ final class UsageEngine: ObservableObject {
                     result = .success(decodeLiveCache(obj))
                 } else { result = .failure(LiveError(text: "no cached reading to replay")) }
             } else {
-                result = await Self.queryUsageAPI()
+                result = await Self.queryUsageAPI(forced: force)
             }
             let freshPlan = Self.planFromClaudeJson()   // live plan/tier, independent of the token
             DispatchQueue.main.async {
@@ -904,12 +1004,20 @@ final class UsageEngine: ObservableObject {
         writePrivate(Data(), to: url)
     }
 
-    private static func queryUsageAPI() async -> Result<APIUsage, LiveError> {
-        guard var token = await ensureAccessToken() else { dbg("token=unavailable"); return .failure(LiveError(text: "no token")) }
+    /// `forced` is a fetch the user asked for by hand: it retries a sign-in that is otherwise being
+    /// left alone (FetchSchedule, "Sign-ins that cannot work").
+    private static func queryUsageAPI(forced: Bool = false) async -> Result<APIUsage, LiveError> {
+        guard var token = await ensureAccessToken(forced: forced) else {
+            dbgOnChange("token=unavailable")
+            return .failure(LiveError(text: "no token"))
+        }
+        dbgOnChange(nil)   // there is a token again, so the next loss is news
         var (code, data) = await callUsage(token)
         if code == 401 {                          // token rejected → force one refresh + retry
-            dbg("usage=401 forcing refresh")
-            if let s = loadStored(), let r = await refresh(s) { saveStored(r); token = r.access; (code, data) = await callUsage(token) }
+            if let s = loadStored(), mayPostRefresh(s.refresh, forced: forced) {
+                dbg("usage=401 forcing refresh")
+                if let r = await refresh(s) { saveStored(r); token = r.access; (code, data) = await callUsage(token) }
+            }
         }
         if code != 200 { dbg("usage=\(code)") }   // quiet in steady state
         guard code == 200, let data = data,
@@ -978,6 +1086,7 @@ final class UsageEngine: ObservableObject {
             FileManager.default.createFile(atPath: url.path, contents: d,
                                            attributes: [.posixPermissions: 0o600])
         }
+        forgetSignedIn()
     }
 
     /// Email/org are returned only in the OAuth token-exchange response - capture them
@@ -1032,7 +1141,13 @@ final class UsageEngine: ObservableObject {
     /// The only readers are readKeychainCreds' two callers, ensureAccessToken and logPlanFields,
     /// and both check this first. cliSignInPresent only asks whether the file or the item EXISTS
     /// (no -w, the secret is not read), so the welcome screen can offer the choice at all.
-    static var cliBootstrapAllowed = false
+    static var cliBootstrapAllowed = false {
+        didSet {
+            // Consent just changed: whatever the last look at the credential found is out of date.
+            guard cliBootstrapAllowed != oldValue else { return }
+            authMemoLock.lock(); emptyBootstrap = nil; authMemoLock.unlock()
+        }
+    }
 
     /// Why the last attempt to borrow Claude Code's credential produced nothing, for the onboarding
     /// button to explain. Claude Code 2.1.3xx still writes its Keychain item but leaves the token
@@ -1065,7 +1180,60 @@ actor RefreshGate {
     /// result rather than starting a second one.
     private static let refreshGate = RefreshGate()
 
-    private static func ensureAccessToken() async -> String? {
+    // What the two dead ends below remember, so a sign-in that cannot work is not tried again on
+    // every 20-second retry. The rules and the measurement behind them are in FetchSchedule
+    // ("Sign-ins that cannot work"). In memory only: a relaunch tries everything once more.
+    private static let authMemoLock = NSLock()
+    /// The refresh token the service last rejected as invalid, and when.
+    private static var rejectedRefresh: (token: String, at: Date)?
+    /// When Claude Code's credential last gave nothing usable, and its file's date at that moment.
+    private static var emptyBootstrap: (at: Date, credentialFile: Date?)?
+    /// The last "no token" line written to the diagnostic log (see dbgOnChange).
+    private static var lastTokenNote: String?
+
+    /// May this refresh token be posted now? False only for one the service has rejected recently.
+    private static func mayPostRefresh(_ token: String, forced: Bool) -> Bool {
+        authMemoLock.lock(); defer { authMemoLock.unlock() }
+        guard let r = rejectedRefresh, r.token == token else { return true }
+        return FetchSchedule.mayRetryRejectedRefresh(now: Date(), rejectedAt: r.at, forced: forced)
+    }
+
+    /// Remember (or, with nil, forget) the refresh token the service rejected as invalid.
+    private static func noteRejectedRefresh(_ token: String?) {
+        authMemoLock.lock(); defer { authMemoLock.unlock() }
+        rejectedRefresh = token.map { ($0, Date()) }
+    }
+
+    /// Remember that Claude Code's credential gave nothing usable just now, or forget it.
+    private static func noteEmptyBootstrap(_ empty: Bool, credentialFile: Date?) {
+        authMemoLock.lock(); defer { authMemoLock.unlock() }
+        emptyBootstrap = empty ? (Date(), credentialFile) : nil
+    }
+
+    /// May Claude Code's credential be read now? False only shortly after it gave nothing usable.
+    private static func mayReadBootstrap(credentialFile: Date?, forced: Bool) -> Bool {
+        authMemoLock.lock(); defer { authMemoLock.unlock() }
+        guard let e = emptyBootstrap else { return true }
+        return FetchSchedule.mayRetryBootstrap(now: Date(), emptyAt: e.at,
+                                               credentialChanged: e.credentialFile != credentialFile, forced: forced)
+    }
+
+    /// A diagnostic line that would otherwise repeat on every retry: written when it differs from
+    /// the last one, and not again until something else has been noted (nil clears it).
+    private static func dbgOnChange(_ note: String?) {
+        authMemoLock.lock()
+        let changed = note != lastTokenNote
+        lastTokenNote = note
+        authMemoLock.unlock()
+        if changed, let note { dbg(note) }
+    }
+
+    private static func claudeCredentialFileDate() -> Date? {
+        let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/.credentials.json")
+        return (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+    }
+
+    private static func ensureAccessToken(forced: Bool = false) async -> String? {
         let now = Date().timeIntervalSince1970 * 1000
         if let s = loadStored() {
             if s.expMs > now + 60_000 { return s.access }
@@ -1075,14 +1243,25 @@ actor RefreshGate {
                 let fresh = Date().timeIntervalSince1970 * 1000
                 let base = loadStored() ?? s
                 if base.expMs > fresh + 60_000 { return base.access }
+                // A token the service has already rejected is not posted again on every retry.
+                guard mayPostRefresh(base.refresh, forced: forced) else { return nil }
                 if let r = await refresh(base) { saveStored(r); dbg("refresh=ok(stored)"); return r.access }
                 dbg("refresh=failed(stored)")
                 return nil
             }
             if let got { return got }
         }
-        guard cliBootstrapAllowed else { dbg("bootstrap=disabled(no consent)"); return nil }
+        guard cliBootstrapAllowed else { dbgOnChange("bootstrap=disabled(no consent)"); return nil }
+        // Claude Code's credential gave nothing a moment ago: do not launch the Keychain helper
+        // again on every retry. lastBootstrapFailure keeps what the last real look found.
+        // The wait ends after five minutes, or sooner when the user refreshes by hand, opens the
+        // card or the Account window (userIsLooking), or, where Claude Code keeps its credential
+        // in a file, when that file is written. On macOS it is in the Keychain and there is no
+        // such file, so its date is nil before and after a sign-in and says nothing.
+        let credentialFile = claudeCredentialFileDate()
+        guard mayReadBootstrap(credentialFile: credentialFile, forced: forced) else { return nil }
         guard let kc = readKeychainCreds() else {
+            noteEmptyBootstrap(true, credentialFile: credentialFile)
             lastBootstrapFailure = lastParseHadEmptyToken ? .emptyToken : .noCredential
             dbg(lastParseHadEmptyToken ? "bootstrap=empty-token (Claude Code keeps its tokens elsewhere now)"
                                        : "bootstrap=no-creds")
@@ -1091,7 +1270,11 @@ actor RefreshGate {
         // Use the CLI's credential only while its access token is still valid. Spending the CLI's
         // refresh token would rotate it and could invalidate the user's own Claude Code login, so
         // when it expires we surface the sign-in cue instead of refreshing on its behalf.
-        if kc.expMs > now + 60_000 { lastBootstrapFailure = nil; saveStored(kc); return kc.access }
+        if kc.expMs > now + 60_000 {
+            noteEmptyBootstrap(false, credentialFile: credentialFile)
+            lastBootstrapFailure = nil; saveStored(kc); return kc.access
+        }
+        noteEmptyBootstrap(true, credentialFile: credentialFile)
         lastBootstrapFailure = .expired
         dbg("bootstrap=cli-token-expired (not spending the CLI refresh token)")
         return nil
@@ -1121,8 +1304,17 @@ actor RefreshGate {
             } else if let b = String(data: data, encoding: .utf8) {
                 dbg("refreshHTTP=\(code) body=\(b.prefix(140))")
             } else { dbg("refreshHTTP=\(code)") }
+            // "invalid_grant" is the service saying this refresh token is dead (expired, revoked,
+            // or already rotated). Remember it, so the retries that follow do not post it again.
+            if code == 400 || code == 401,
+               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (o["error"] as? String) == "invalid_grant" {
+                noteRejectedRefresh(t.refresh)
+                dbg("refresh token rejected as invalid: leaving it alone for an hour (a new sign-in is tried at once)")
+            }
             return nil
         }
+        noteRejectedRefresh(nil)
         let rt = (o["refresh_token"] as? String) ?? t.refresh
         let exp = Date().timeIntervalSince1970 * 1000 + (((o["expires_in"] as? Double) ?? 28800) * 1000)
         return Tok(access: a, refresh: rt, expMs: exp, scopes: t.scopes)
@@ -1313,12 +1505,12 @@ actor RefreshGate {
 
     // MARK: - Local snapshot computation
 
-    private static func computeSnapshot(entries: [Entry], cap: Int, weeklyCap: Int, now: Date,
+    /// `blocks` is `buildBlocks(entries)`, passed in because every caller needs it as well.
+    private static func computeSnapshot(entries: [Entry], blocks: [Block], cap: Int, weeklyCap: Int, now: Date,
                                         weeklyResetAt: Date? = nil) -> UsageSnapshot {
         var snap = UsageSnapshot()
         snap.sessionCap = cap
         snap.weeklyCap = weeklyCap
-        let blocks = buildBlocks(entries)
         if let active = blocks.last, now < active.start.addingTimeInterval(FIVE_HOURS) {
             snap.sessionFresh = active.fresh
             snap.sessionCost = active.cost
@@ -1330,12 +1522,29 @@ actor RefreshGate {
         // right after a reset when a rolling week still carries the previous week's work.
         let weekAgo = weeklyResetAt.flatMap { $0 > now ? $0.addingTimeInterval(-WEEK) : nil }
             ?? now.addingTimeInterval(-WEEK)
-        var byFamily: [String: Double] = [:]
+        // The family of a model name is worked out once per distinct name, not once per entry
+        // (it lowercases and searches the name). Each family's cost is still added up entry by
+        // entry in the same order as before, so the sums are the same to the last bit.
+        var familyOf: [SharedText: Int] = [:]      // model name → index into the two arrays below
+        var familyNames: [String] = [], familyCost: [Double] = []
+        var lastModel: SharedText? = nil, lastFamily = -1
         for e in entries where e.ts >= weekAgo {
             snap.weeklyFresh += e.freshTokens
             snap.weeklyCost += e.cost
-            byFamily[modelFamily(e.model), default: 0] += e.cost
+            if lastFamily < 0 || e.model != lastModel {
+                lastModel = e.model
+                if let i = familyOf[e.model] { lastFamily = i } else {
+                    let name = modelFamily(e.model.text)
+                    if let i = familyNames.firstIndex(of: name) { lastFamily = i } else {
+                        familyNames.append(name); familyCost.append(0); lastFamily = familyNames.count - 1
+                    }
+                    familyOf[e.model] = lastFamily
+                }
+            }
+            familyCost[lastFamily] += e.cost
         }
+        var byFamily: [String: Double] = [:]
+        for (name, cost) in zip(familyNames, familyCost) { byFamily[name] = cost }
         // Per-model share of the week (all models, not just the API-capped ones). Sorted biggest
         // first; ties broken by name for determinism. Drops zero/negative-cost families.
         let total = byFamily.values.reduce(0, +)
@@ -1349,7 +1558,11 @@ actor RefreshGate {
 
     private static func buildBlocks(_ entries: [Entry]) -> [Block] {
         guard !entries.isEmpty else { return [] }
-        let sorted = entries.sorted { $0.ts < $1.ts }
+        // Only the three fields a block is built from are sorted, not the whole entries (each
+        // carries three strings, so sorting those meant copying and reference counting all of
+        // them on every refresh). The sort is stable, so entries with the same timestamp keep
+        // the order they had, exactly as when the entries themselves were sorted.
+        let sorted = entries.map { (ts: $0.ts, freshTokens: $0.freshTokens, cost: $0.cost) }.sorted { $0.ts < $1.ts }
         var blocks: [Block] = []
         func floorHour(_ d: Date) -> Date {
             Date(timeIntervalSinceReferenceDate: (d.timeIntervalSinceReferenceDate / 3600).rounded(.down) * 3600)
@@ -1404,17 +1617,69 @@ actor RefreshGate {
     // `offset` = bytes already parsed (a line boundary); `size` = file size at last scan (for the
     // unchanged check). A grown file is read from `offset` only; the trailing partial line is left
     // for the next scan.
-    private struct FileEntries { let mod: Date; let size: UInt64; let offset: UInt64; let items: [(entry: Entry, key: String)] }
+    // `key` is the de-duplication key as a 64-bit hash (ScanCache.keyHash, the same one the Insights
+    // scan uses; 0 = the line had no message id). It used to be the id string itself, a second
+    // small allocation per record. `firstTs` and `maxTs` are the earliest and latest record in the
+    // file, kept here so the merge does not have to walk every file's records to find them.
+    //
+    // The lines are kept packed (PackedUsage, 40 bytes each; they used to be 112). This cache
+    // holds every line of every log in the kept history, copies included, so it is the largest
+    // thing the app keeps in memory. What a packed line leaves out is kept once per log instead
+    // of once per line: the project, and the chat title the lines were read under.
+    private struct FileEntries {
+        let mod: Date; let size: UInt64; let offset: UInt64
+        let items: [PackedUsage]
+        /// The counts of any line too large to pack, by its place in `items`. Empty for real logs.
+        let wide: [Int: PackedUsage.Wide]
+        let project: SharedText
+        /// The chat title each stretch of `items` was read under: `items[..<upTo]` of the first,
+        /// then on to the next one's `upTo`. One stretch, unless the chat was given its title
+        /// between two reads: the lines read before keep the title they were read with, as they
+        /// did when every line carried its own copy.
+        let sessions: [(upTo: Int, text: SharedText)]
+        let firstTs: Date   // .distantFuture when the file has no usage records
+        let maxTs: Date     // .distantPast when the file has no usage records
+        /// Set when the file's records have all fallen out of the kept history and were let go:
+        /// the date of its last record. `items` is empty then. See ParkedLog.
+        var parkedNewest: Date? = nil
+    }
     private var entryCache: [String: FileEntries] = [:]
+    /// The models the packed lines name by number, each with its price, looked up once. Guarded
+    /// by entryCacheLock like the cache itself. A model is never removed, so a number stays good.
+    private var packedModels: [(text: SharedText, price: Price)] = []
+    private var packedModelNumber: [SharedText: UInt32] = [:]
+    /// Goes up whenever `entryCache` changes at all (see MergeStamp). Guarded by the same lock.
+    private var entryCacheVersion: UInt64 = 0
     private let entryCacheLock = NSLock()
+    /// What the passes over the log files have covered so far (see loadEntries). `generation` is
+    /// the LogIndex generation the last pass worked through. `coveredSince` is the date such that
+    /// every log NOT in the cache was last changed before it, so a window that starts no earlier
+    /// has nothing to find among them. nil until a pass has completed, and again after a pass
+    /// that could not open a file. Guarded by entryCacheLock, like everything below.
+    private var filePass: (generation: UInt64, coveredSince: Date)?
+    /// The latest last-record date among the parked files. A kept history that starts after it
+    /// reaches none of them (ParkedLog).
+    private var newestParked: Date = .distantPast
+    private var lastParkPass: Date = .distantPast
+    /// The last merge made for the quick refresh, kept so that a refresh which finds no log
+    /// changed hands back the same list instead of sorting and de-duplicating the week again.
+    private var quickMerge: (stamp: MergeStamp, entries: [Entry])?
+    /// Only ever used inside loadEntries, under entryCacheLock. They used to be created afresh on
+    /// every call, every couple of seconds, and creating one is not cheap.
+    private static let entryISO: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+    private static let entryISONoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime]; return f
+    }()
     private static let usageNeedle = Data("\"usage\"".utf8)
 
     /// Parse the usage lines out of a byte buffer (only lines whose bytes contain the usage needle are
     /// decoded, so huge tool-output lines cost a memchr). Returns the parsed items and how many bytes
     /// were consumed up to the last complete line (the trailing partial line is not consumed).
-    private static func parseUsageBytes(_ data: Data, project: String, session: String,
-                                        _ iso: ISO8601DateFormatter, _ isoNoFrac: ISO8601DateFormatter) -> (items: [(Entry, String)], consumed: UInt64) {
-        var items: [(Entry, String)] = []
+    private static func parseUsageBytes(_ data: Data, _ iso: ISO8601DateFormatter,
+                                        _ isoNoFrac: ISO8601DateFormatter) -> (items: [(ParsedUsage, UInt64)], consumed: UInt64) {
+        var items: [(ParsedUsage, UInt64)] = []
         // Parse ONLY the complete lines. The trailing piece after the last newline is not consumed
         // (see `consumed` below), so parsing it here would hand back an entry whose bytes the next
         // scan reads again: one write landing exactly on a line boundary, and that message is
@@ -1429,24 +1694,63 @@ actor RefreshGate {
                   let message = obj["message"] as? [String: Any],
                   let usage = message["usage"] as? [String: Any],
                   let ts = fastISO8601Date(tsStr) ?? iso.date(from: tsStr) ?? isoNoFrac.date(from: tsStr) else { continue }
-            let key = (message["id"] as? String).map { $0 + ":" + ((obj["requestId"] as? String) ?? "") } ?? ""
+            let key = ScanCache.keyHash((message["id"] as? String).map { $0 + ":" + ((obj["requestId"] as? String) ?? "") } ?? "")
             let cc = usage["cache_creation"] as? [String: Any]
             let totalCreate = (usage["cache_creation_input_tokens"] as? Int) ?? 0
             let c5 = (cc?["ephemeral_5m_input_tokens"] as? Int)
             let c1 = (cc?["ephemeral_1h_input_tokens"] as? Int) ?? 0
-            items.append((Entry(
-                ts: ts,
-                input: (usage["input_tokens"] as? Int) ?? 0,
-                output: (usage["output_tokens"] as? Int) ?? 0,
-                cache5m: c5 ?? (cc == nil ? totalCreate : 0),   // no breakdown → treat as 5m
-                cache1h: c1,
-                cacheRead: (usage["cache_read_input_tokens"] as? Int) ?? 0,
-                model: (message["model"] as? String) ?? "unknown",
-                project: project, session: session), key))
+            let input = (usage["input_tokens"] as? Int) ?? 0
+            let output = (usage["output_tokens"] as? Int) ?? 0
+            let cache5m = c5 ?? (cc == nil ? totalCreate : 0)   // no breakdown → treat as 5m
+            let cacheRead = (usage["cache_read_input_tokens"] as? Int) ?? 0
+            let model = SharedText((message["model"] as? String) ?? "unknown")
+            items.append((ParsedUsage(
+                ts: ts, input: input, output: output, cache5m: cache5m, cache1h: c1, cacheRead: cacheRead,
+                model: model), key))
         }
         // Consume exactly what was parsed: through the last newline. A trailing partial line is
         // left for the next scan, which reads it once the rest of it exists.
         let consumed = lastNL.map { UInt64(data.distance(from: data.startIndex, to: $0) + 1) } ?? 0
+        return (items, consumed)
+    }
+
+    /// How much of a log is held in memory at a time while it is parsed.
+    private static let readChunk = 4 << 20
+
+    /// Parse the usage lines of an open log from `offset` to its end, a few megabytes at a time.
+    ///
+    /// The whole remainder used to be read into memory in one piece. A single conversation's log
+    /// can run to hundreds of megabytes, and the first scan after launch reads such files from the
+    /// start, so the launch peak was set by the largest log on the machine (measured: 0.5 to
+    /// 0.65 GB on a folder whose largest log is 277 MB). Reading in pieces gives the same records:
+    /// each piece is parsed up to its last complete line and the rest is carried into the next
+    /// piece, which is the rule the incremental scan already relies on between two scans
+    /// (CUB_SCAN_SELFTEST checks it on the real logs). `consumed` ends just after the last complete
+    /// line, exactly as before; a trailing partial line is left for the next scan.
+    private static func parseUsage(from h: FileHandle, at offset: UInt64, _ iso: ISO8601DateFormatter,
+                                   _ isoNoFrac: ISO8601DateFormatter) -> (items: [(ParsedUsage, UInt64)], consumed: UInt64) {
+        var items: [(ParsedUsage, UInt64)] = []
+        var consumed: UInt64 = 0
+        var carried = Data()   // the bytes after the last complete line read so far
+        try? h.seek(toOffset: offset)
+        var atEnd = false
+        while !atEnd {
+            autoreleasepool {
+                guard let piece = try? h.read(upToCount: readChunk), !piece.isEmpty else { atEnd = true; return }
+                // Only the new piece is searched for a line break. A piece without one is the
+                // middle of a single long line: it is added to what is carried and nothing is
+                // parsed yet. The carried bytes used to be copied and searched again with every
+                // piece, so one line of many megabytes cost its length squared.
+                guard let lastNL = piece.lastIndex(of: 0x0A) else { carried.append(piece); return }
+                let cut = piece.index(after: lastNL)
+                let head = piece[piece.startIndex..<cut]
+                let buffer = carried.isEmpty ? head : carried + head
+                let (found, used) = parseUsageBytes(buffer, iso, isoNoFrac)
+                items.append(contentsOf: found)
+                consumed += used   // the buffer ends on a line break, so all of it was used
+                carried = Data(piece[cut...])
+            }
+        }
         return (items, consumed)
     }
 
@@ -1464,10 +1768,10 @@ actor RefreshGate {
         for case let url as URL in walker {
             guard url.pathExtension == "jsonl", let all = try? Data(contentsOf: url), all.count > 4 else { continue }
             files += 1
-            let full = parseUsageBytes(all, project: "p", session: "s", iso, isoNoFrac).items
+            let full = parseUsageBytes(all, iso, isoNoFrac).items
             let mid = all.count / 2
-            let (i1, consumed1) = parseUsageBytes(Data(all[0..<mid]), project: "p", session: "s", iso, isoNoFrac)
-            let (i2, _) = parseUsageBytes(Data(all[Int(consumed1)..<all.count]), project: "p", session: "s", iso, isoNoFrac)
+            let (i1, consumed1) = parseUsageBytes(Data(all[0..<mid]), iso, isoNoFrac)
+            let (i2, _) = parseUsageBytes(Data(all[Int(consumed1)..<all.count]), iso, isoNoFrac)
             let delta = i1 + i2
             let ff = full.reduce(0) { $0 + $1.0.freshTokens }, fd = delta.reduce(0) { $0 + $1.0.freshTokens }
             tFull += ff; tDelta += fd; cFull += full.count; cDelta += delta.count
@@ -1486,29 +1790,50 @@ actor RefreshGate {
     /// re-parsed on EVERY quickRefresh tick from 18 files that are touched recently but whose last
     /// usage entry is older than the quick window. That is what pegged a core. Retention is now a
     /// property of the engine, so a deep entry survives a shallow scan.
-    private func loadEntries(since: Date, retain: Date) -> [Entry] {
+    ///
+    /// `quick` marks the call from quickRefresh, the one that repeats every couple of seconds: its
+    /// merged list is kept, and handed back as it is while no log has changed.
+    private func loadEntries(since: Date, retain: Date, quick: Bool = false) -> (entries: [Entry], stamp: MergeStamp) {
         entryCacheLock.lock(); defer { entryCacheLock.unlock() }
-        let fm = FileManager.default
-        guard let walker = fm.enumerator(at: projectsDir,
-                                         includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                                         options: [.skipsHiddenFiles]) else { return [] }
-        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoNoFrac = ISO8601DateFormatter(); isoNoFrac.formatOptions = [.withInternetDateTime]
-        var live = Set<String>()
-        // One autorelease pool per file, for the same reason as in scanFilesSync: otherwise the
-        // buffers read from every file live until the whole pass ends (the measured cold-start peak
-        // is in BACKLOG.md). `return` inside the pool moves on to the next file.
-        for case let url as URL in walker {
+        // The shared index, not a walk of the tree. This runs every couple of seconds while a chat
+        // is active, and listing thousands of files each time was the largest single cost in it.
+        let index = LogIndex.shared.listing(changedSince: filePass?.generation)
+        let files = index.files
+        let iso = Self.entryISO, isoNoFrac = Self.entryISONoFrac
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        // Which files to look at. Looking every one of them up in the cache, thousands of lookups,
+        // was done on every refresh, and nearly always to find that nothing had changed. A file
+        // needs looking at only if it changed since the last pass, or if this call asks for more
+        // than the passes so far have covered: a window starting earlier than any before it (a
+        // log left out as too old may now belong), or a kept history that now reaches a parked
+        // file. Otherwise the index's list of changed files is the whole job, and when that list
+        // is empty there is no pass at all.
+        let covered = filePass?.coveredSince
+        // The cut-off for "too old to read". Never later than what earlier passes used, so a log
+        // that changes is judged by the deepest window in use, as a pass over every file would.
+        let floor = covered.map { min(since, $0) } ?? since
+        var changedOnly: [String]? = nil
+        if let covered, since >= covered, retain > newestParked, let changed = index.changed { changedOnly = changed }
+        var stillThere = 0   // cached files that are in the index (counted on a pass over every file)
+        var couldNotOpen = false
+        func visit(_ path: String, _ st: LogStat) {
+            let cached = entryCache[path]
+            if cached != nil { stillThere += 1 }
+            let parked = cached?.parkedNewest
+            if let c = cached, c.mod == st.mod, c.size == st.size {
+                // Unchanged: reuse what is cached. A parked file is read again only when the kept
+                // history has been widened far enough back to reach its last record.
+                guard let newest = parked,
+                      ParkedLog.mustReadAgain(changed: false, newest: newest, retain: retain) else { return }
+            }
+            if st.mod < floor, cached == nil || parked != nil { return }        // old + nothing kept → skip
+            // One autorelease pool per file, for the same reason as in scanFilesSync: otherwise the
+            // buffers read from every file live until the whole pass ends (the measured cold-start
+            // peak is in BACKLOG.md). `return` inside the pool moves on to the next file.
             autoreleasepool {
-                guard url.pathExtension == "jsonl" else { return }
-                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                guard let mod = vals?.contentModificationDate else { return }
-                let size = UInt64(vals?.fileSize ?? 0)
-                let path = url.path; live.insert(path)
-                let cached = entryCache[path]
-                if let c = cached, c.mod == mod, c.size == size { return }     // unchanged → reuse cache
-                if mod < since, cached == nil { return }                       // old + never parsed → skip
-                let project = Self.projectDisplayName(url, home: FileManager.default.homeDirectoryForCurrentUser.path)
+                let url = URL(fileURLWithPath: path, isDirectory: false)
+                let mod = st.mod, size = st.size
+                let project = Self.projectDisplayName(url, home: home)
                 let sid = url.deletingPathExtension().lastPathComponent
                 // The file is named after a UUID and the conversation's title lives inside it. Naming
                 // records by the filename is what put raw session ids in front of the reader wherever
@@ -1521,54 +1846,176 @@ actor RefreshGate {
                 // offset: the bytes before it are different bytes now, and reading from there splices
                 // the middle of a new file onto entries from an old one. The scan path already tests
                 // both; this one is the same rule, written the same way.
-                let canAppend = cached != nil && size >= cached!.size && size >= cached!.offset
+                // A parked file kept no records, so there is nothing to append to: read it whole.
+                let canAppend = cached != nil && parked == nil && size >= cached!.size && size >= cached!.offset
                 let base = canAppend ? cached!.offset : 0
                 var items = canAppend ? cached!.items : []
+                var wide = canAppend ? cached!.wide : [:]
+                var sessions = canAppend ? cached!.sessions : []
                 guard let h = try? FileHandle(forReadingFrom: url) else {
                     // Leave the cache entry exactly as it was. Stamping the file's CURRENT date and
                     // size onto an entry we failed to read makes it look freshly parsed, so the
                     // unchanged check skips it from then on and that conversation's usage is frozen
                     // for the life of the process. A file we could not open is a file we know nothing
-                    // new about; the next pass should try again.
+                    // new about; the next pass should try again (and so it looks at every file).
+                    couldNotOpen = true
                     return
                 }
-                try? h.seek(toOffset: base)
-                let data = h.readDataToEndOfFile(); try? h.close()
-                let (newItems, consumed) = Self.parseUsageBytes(data, project: project, session: session, iso, isoNoFrac)
-                items.append(contentsOf: newItems)
-                entryCache[path] = FileEntries(mod: mod, size: size, offset: base + consumed, items: items)
+                let (newItems, consumed) = Self.parseUsage(from: h, at: base, iso, isoNoFrac)
+                try? h.close()
+                var firstTs = canAppend ? cached!.firstTs : Date.distantFuture
+                var maxTs = canAppend ? cached!.maxTs : Date.distantPast
+                // Room for exactly what is being added. The list is copied whenever it grows (the
+                // cache still holds the old one), so growing it by doubling bought nothing and
+                // left up to half of every list unused.
+                items.reserveCapacity(items.count + newItems.count)
+                for (e, key) in newItems {
+                    if e.ts < firstTs { firstTs = e.ts }
+                    if e.ts > maxTs { maxTs = e.ts }
+                    let model: UInt32
+                    if let known = packedModelNumber[e.model] { model = known } else {
+                        model = UInt32(packedModels.count)
+                        packedModels.append((e.model, priceFor(model: e.model.text)))
+                        packedModelNumber[e.model] = model
+                    }
+                    let counts: PackedUsage.Wide = (e.input, e.output, e.cache5m, e.cache1h, e.cacheRead)
+                    if let packed = PackedUsage(ts: e.ts, key: key, model: model, counts) {
+                        items.append(packed)
+                    } else {
+                        wide[items.count] = counts
+                        items.append(PackedUsage(wideAt: e.ts, key: key, model: model))
+                    }
+                }
+                if !newItems.isEmpty {
+                    let title = SharedText(session)
+                    if let last = sessions.last, last.text == title { sessions[sessions.count - 1].upTo = items.count }
+                    else { sessions.append((items.count, title)) }
+                }
+                entryCache[path] = FileEntries(mod: mod, size: size, offset: base + consumed, items: items, wide: wide,
+                                               project: SharedText(project), sessions: sessions,
+                                               firstTs: firstTs, maxTs: maxTs)
+                entryCacheVersion &+= 1
+                if cached == nil { stillThere += 1 }
             }
         }
+        if let changedOnly {
+            for path in changedOnly {
+                if let st = files[path] { visit(path, st) }
+                else if entryCache.removeValue(forKey: path) != nil { entryCacheVersion &+= 1 }   // the log is gone
+            }
+        } else {
+            for (path, st) in files { visit(path, st) }
+        }
+        filePass = couldNotOpen ? nil : (index.generation, floor)
         // Drop deleted files, and also files that have fallen entirely out of the window. Only the
         // first of those used to happen, so every log ever touched kept its parsed entries in
         // memory for the life of the process: on a machine with a thousand logs the cache grew
         // without limit and never gave anything back. A file that returns to the window later is
         // simply re-read from the start, which is what happens for one it had never seen.
-        entryCache = entryCache.filter { path, fe in
-            guard live.contains(path) else { return false }
-            guard let newest = fe.items.last?.entry.ts else { return true }   // parsed, nothing in it
-            return newest >= retain
+        // Every cached file was met in the loop above unless one has vanished, and only then is
+        // each cached path looked up in the index.
+        //
+        // A file that has fallen out of the window is PARKED, not forgotten: its records are let
+        // go but its date, size and last record's date are kept. Forgetting it made it look like
+        // a file never seen, so if it had been touched within the last week (an old chat that was
+        // renamed, say) it was read again in full on every refresh and dropped again every time.
+        // Measured on a frozen copy of 5,896 logs with 30 days kept: about 350 ms of CPU per
+        // refresh, every two seconds while a chat ran. ParkedLog has the rule.
+        //
+        // This runs after a pass over every file, and otherwise once a minute: a file falls out
+        // of the kept history because time passed, not because anything changed, and a minute's
+        // delay in letting its records go changes no number (the merge below never reads them).
+        let now = Date()
+        if changedOnly == nil || now < lastParkPass || now.timeIntervalSince(lastParkPass) >= 60 {
+            lastParkPass = now
+            let someVanished = changedOnly == nil && stillThere != entryCache.count
+            var dropped: [String] = []
+            var parkedNow: [(path: String, newest: Date)] = []
+            var latestParked = Date.distantPast
+            for (path, fe) in entryCache {
+                if someVanished, files[path] == nil { dropped.append(path); continue }
+                if let newest = fe.parkedNewest {
+                    if newest > latestParked { latestParked = newest }
+                } else if let newest = fe.items.last?.ts, newest < retain {
+                    parkedNow.append((path, newest))
+                    if newest > latestParked { latestParked = newest }
+                }
+            }
+            for path in dropped { entryCache[path] = nil }
+            for (path, newest) in parkedNow {
+                guard let fe = entryCache[path] else { continue }
+                entryCache[path] = FileEntries(mod: fe.mod, size: fe.size, offset: fe.offset, items: [], wide: [:],
+                                               project: fe.project, sessions: [],
+                                               firstTs: .distantFuture, maxTs: .distantPast, parkedNewest: newest)
+            }
+            newestParked = latestParked
+            if !dropped.isEmpty || !parkedNow.isEmpty { entryCacheVersion &+= 1 }
+        }
+        // The same cache and no entry has left the window since the last quick merge: the merge
+        // below would come out entry for entry the same (MergeStamp), so it is not made again.
+        if quick, let last = quickMerge {
+            let again = MergeStamp(cacheVersion: entryCacheVersion, since: since, earliestInWindow: last.stamp.earliestInWindow)
+            if again.sameEntries(as: last.stamp) { return (last.entries, again) }
         }
         // Merge cached items, de-duped by message id, filtered by `since`. The first copy wins, so
         // the files are walked in a fixed order, the same rule as scanFilesSync: earliest entry
         // first, then the file's last change, then path. Dictionary order changes with every
         // launch and the copies are not always identical, so without this the same logs could
         // give different numbers.
-        var seen = Set<String>(); var out: [Entry] = []
-        let firstTs = entryCache.mapValues { fe in fe.items.lazy.map(\.entry.ts).min() ?? .distantFuture }
-        let ordered = entryCache.sorted { a, b in
-            let ta = firstTs[a.key] ?? .distantFuture, tb = firstTs[b.key] ?? .distantFuture
-            if ta != tb { return ta < tb }
-            if a.value.mod != b.value.mod { return a.value.mod < b.value.mod }
-            return a.key < b.key
+        //
+        // Only files with a record inside the window take part. A file whose latest record is
+        // older than `since` contributed nothing before either (every one of its records failed
+        // the date test, and a record that fails it is never remembered as seen), so leaving it
+        // out of the ordering changes no result; it only stops a refresh of the last week from
+        // sorting and walking three months of files.
+        var ordered: [(path: String, fe: FileEntries)] = []
+        var total = 0
+        for (path, fe) in entryCache where fe.maxTs >= since {
+            ordered.append((path, fe)); total += fe.items.count
         }
+        ordered.sort { a, b in
+            if a.fe.firstTs != b.fe.firstTs { return a.fe.firstTs < b.fe.firstTs }
+            if a.fe.mod != b.fe.mod { return a.fe.mod < b.fe.mod }
+            return a.path < b.path
+        }
+        var seen = Set<UInt64>(); var out: [Entry] = []
+        seen.reserveCapacity(total); out.reserveCapacity(total)
+        var earliest = Date.distantFuture   // earliest entry in the window, copies included
         for (_, fe) in ordered {
-            for (e, key) in fe.items where e.ts >= since {
-                if !key.isEmpty { if seen.contains(key) { continue }; seen.insert(key) }
-                out.append(e)
+            var stretch = 0   // which of fe.sessions the line at hand was read under
+            let anyWide = !fe.wide.isEmpty
+            for i in fe.items.indices {
+                let line = fe.items[i]
+                guard line.ts >= since else { continue }
+                if line.ts < earliest { earliest = line.ts }
+                // key 0: the line carried no message id, so there is nothing to match on; keep it.
+                if line.key != 0 { if seen.contains(line.key) { continue }; seen.insert(line.key) }
+                while stretch + 1 < fe.sessions.count, i >= fe.sessions[stretch].upTo { stretch += 1 }
+                let c = anyWide ? (fe.wide[i] ?? line.counts) : line.counts
+                let model = packedModels[Int(line.model)]
+                // The same sum tokenCost(model:) makes, on the same numbers, with the price
+                // priceFor(model:) gave for this model's name: the same cost to the last bit.
+                out.append(Entry(ts: line.ts, input: c.input, output: c.output, cache5m: c.cache5m, cache1h: c.cache1h,
+                                 cacheRead: c.cacheRead, model: model.text, project: fe.project,
+                                 session: fe.sessions[stretch].text,
+                                 cost: tokenCost(price: model.price, input: c.input, output: c.output,
+                                                 cache5m: c.cache5m, cache1h: c.cache1h, cacheRead: c.cacheRead)))
             }
         }
-        return out
+        let stamp = MergeStamp(cacheVersion: entryCacheVersion, since: since, earliestInWindow: earliest)
+        if quick {
+            // The week's list is kept between refreshes, so it is cut to the room it uses. It was
+            // given room for every line of every log that reaches into the week, copies and older
+            // lines included: several times what it holds. Same entries, same order.
+            if out.capacity > out.count + out.count / 8 {
+                var exact: [Entry] = []
+                exact.reserveCapacity(out.count)
+                exact.append(contentsOf: out)
+                out = exact
+            }
+            quickMerge = (stamp, out)
+        }
+        return (out, stamp)
     }
 }
 

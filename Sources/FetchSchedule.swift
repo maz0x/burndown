@@ -75,4 +75,53 @@ enum FetchSchedule {
     static func retryAt(now: Date, lastFetch: Date, interval: TimeInterval, step: Int) -> Date {
         max(now.addingTimeInterval(backoffDelay(step: step)), lastFetch.addingTimeInterval(interval))
     }
+
+    // MARK: Sign-ins that cannot work
+
+    // A fetch with no usable sign-in fails, and a failed fetch is retried at the floor, every 20
+    // seconds. Each retry used to go through the whole sign-in ladder again: post the saved refresh
+    // token (which the service had already rejected as expired), then read Claude Code's
+    // credential, which starts a helper process to ask the Keychain. Measured on a Mac whose saved
+    // sign-in had expired that morning: about 180 rounds an hour, each one a network request, a
+    // process launch and five lines in the diagnostic log, for an answer that could not change.
+    // The two rules below stop the repeats. The fetch itself keeps its cadence; a fetch the user
+    // asks for by hand (`forced`) always tries everything.
+
+    /// How long a refresh token the service rejected as invalid is left alone. Such a token does
+    /// not come back to life, so in practice this ends when the user signs in again (a new token
+    /// is a different token and is tried at once). The hourly retry only covers a wrong rejection.
+    static let rejectedRefreshRetry: TimeInterval = 3600
+
+    /// Whether to post a refresh token that the service rejected as invalid at `rejectedAt`.
+    static func mayRetryRejectedRefresh(now: Date, rejectedAt: Date, forced: Bool) -> Bool {
+        // A clock that moved backwards must not strand the token: `now` before the rejection counts as due.
+        forced || now < rejectedAt || now.timeIntervalSince(rejectedAt) >= rejectedRefreshRetry
+    }
+
+    /// How long to wait before reading Claude Code's credential again after it gave nothing usable.
+    static let emptyBootstrapRetry: TimeInterval = 300
+
+    /// Whether to read Claude Code's credential again after it gave nothing usable at `emptyAt`.
+    /// `credentialChanged` is true when its credential file has been written since. That is what
+    /// a fresh Claude Code sign-in looks like where the credential is kept in a file. On macOS it
+    /// is kept in the Keychain, there is no such file, and this is never true: there the wait
+    /// ends after `emptyBootstrapRetry`, or at once when the user asks for a refresh (`forced`)
+    /// or opens the card or the Account window (`mayLookAgain`).
+    static func mayRetryBootstrap(now: Date, emptyAt: Date, credentialChanged: Bool, forced: Bool) -> Bool {
+        forced || credentialChanged || now < emptyAt || now.timeIntervalSince(emptyAt) >= emptyBootstrapRetry
+    }
+
+    /// Opening the card or the Account window while there is no usable sign-in makes the app
+    /// look at Claude Code's credential again, but not more often than this (each look starts a
+    /// helper process).
+    static let lookAgainEvery: TimeInterval = 10
+
+    /// Whether opening the card or the Account window at `now` should make the app look for a
+    /// sign-in again. Only when the numbers are missing for want of one (`noToken`), and not
+    /// within `lookAgainEvery` of the last such look.
+    static func mayLookAgain(now: Date, lastLook: Date?, noToken: Bool) -> Bool {
+        guard noToken else { return false }
+        guard let lastLook else { return true }
+        return now < lastLook || now.timeIntervalSince(lastLook) >= lookAgainEvery
+    }
 }

@@ -231,7 +231,6 @@ struct InsightsView: View {
         // the defaults were sized for a 420pt column. The popover has its own zoom; these are
         // deliberately separate settings because they are two different reading distances.
         .frame(minWidth: 900, idealWidth: 1160, minHeight: 600)
-        .overlay(alignment: .topTrailing) { textSizeControl(p) }
         // Loading state: the full-history scan takes a few seconds; make that unmistakable
         // instead of showing partial numbers that read as final.
         .overlay { loadingOverlay(p) }
@@ -241,8 +240,13 @@ struct InsightsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .insightsClosed)) { _ in releaseHistory() }
     }
 
-    /// A- / A+ in the corner. Nothing else in the window competes for that spot, and a reader who
-    /// needs bigger text should not have to find a Settings pane to get it.
+    /// A- / A+ at the right of the header. A reader who needs bigger text should not have to find a
+    /// Settings pane to get it.
+    ///
+    /// It used to float over the window's top-right corner, outside the scrolling page. Scrolled,
+    /// the lists passed underneath it and it sat on top of their right-hand column, which is the
+    /// cost figures: one row's dollar amount was always hidden behind "115%". In the header it
+    /// scrolls away with the page and never covers anything.
     private func textSizeControl(_ p: Palette) -> some View {
         let sc = settings.insightsTextScale
         // focusable(false) on both buttons, or macOS parks the keyboard focus ring on the first one
@@ -262,7 +266,6 @@ struct InsightsView: View {
         }
         .padding(.horizontal, 7).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(p.track.opacity(0.6)))
-        .padding(16)
         .help("Text size in this window")
     }
 
@@ -298,6 +301,7 @@ struct InsightsView: View {
                             Text("Where your Claude usage goes").font(.system(size: ts(11))).foregroundStyle(p.sub)
                         }
                         Spacer()
+                        textSizeControl(p)
                     }
                     scopePicker(p)
                 }
@@ -477,7 +481,12 @@ struct InsightsView: View {
                 Text("No active block of work right now.").font(.callout).foregroundStyle(p.sub)
             } else {
                 Text("By model").font(.caption).foregroundStyle(p.sub)
-                rollupBars(rollupByModelFamily(blockRecs), p, hue: { modelHue($0, p).opacity(0.88) })
+                // Rows with no tokens are left out. Claude Code writes a few entries with no real
+                // model behind them and zero usage, and they came out as an "Other" row reading 0
+                // under real model names: a row that says nothing happened, for something nobody
+                // used. An "Other" row that carries real tokens still shows.
+                rollupBars(rollupByModelFamily(blockRecs).filter { $0.tokens > 0 }, p,
+                           hue: { modelHue($0, p).opacity(0.88) })
             }
         }
     }
@@ -976,10 +985,17 @@ struct InsightsView: View {
             Text(what).font(.system(size: ts(10))).foregroundStyle(p.faint)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        // A fixed column, not a flexible one. Sharing the window's width meant the three buttons
-        // drifted further apart every time the window was widened, until they were a metre apart
-        // with their captions stretched between them.
-        .frame(width: ts(240), alignment: .leading)
+        // A column that never grows past its size, not a flexible one. Sharing the window's width
+        // meant the three buttons drifted further apart every time the window was widened, until
+        // they were a metre apart with their captions stretched between them.
+        //
+        // It may get NARROWER, though. Three fixed columns of 240 scale with the text size, and
+        // from 110% up they were wider than the window at its smallest width. A page wider than
+        // its window is centred, so the whole of Insights lost its left and right margins and the
+        // icons at the left edge were cut in half. The priority gives the columns the room before
+        // the trailing spacer, so they are full size whenever the window has it.
+        .frame(maxWidth: ts(240), alignment: .leading)
+        .layoutPriority(1)
     }
     /// Native save panel (the old path wrote straight into ~/Downloads, which fails silently
     /// when the folder is sandboxed or relocated); a toast confirms the write either way.

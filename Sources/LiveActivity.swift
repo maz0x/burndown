@@ -7,7 +7,7 @@ struct TimedSample: Equatable { let t: Date; let v: Double }
 
 /// Near-real-time token-consumption monitor.
 ///
-/// Tails `~/.claude/projects/**/*.jsonl` every ~1.5s, reading only the bytes
+/// Tails `~/.claude/projects/**/*.jsonl` every couple of seconds, reading only the bytes
 /// APPENDED since the previous tick (never re-parsing history), and reports a
 /// token *rate* (tokens/min over the last 60s) plus an `active` flag. This is
 /// what makes the speedometer needle swing and the odometer roll when Claude is
@@ -186,7 +186,6 @@ final class LiveActivity: ObservableObject {
         trim(Date())
     }
 
-    private let projectsDir: URL
     private let storeURL: URL
     private var lastUsageAt: Date = .distantPast
     private var lastPersist: Date = .distantPast
@@ -200,13 +199,13 @@ final class LiveActivity: ObservableObject {
     /// Both maps above are keyed by path and were only ever added to, so every log the tail ever
     /// touched kept an entry for the life of the process, including ones deleted weeks ago. Small
     /// per entry and unbounded in aggregate, which is the shape of a leak rather than of a cache.
-    private func pruneVanishedFiles(_ live: Set<String>) {
+    private func pruneVanishedFiles(_ live: [String: LogStat]) {
         guard offsets.count > live.count || cwdByPath.count > live.count
               || titleByPath.count > live.count || titleScanned.count > live.count else { return }
-        offsets = offsets.filter { live.contains($0.key) }
-        cwdByPath = cwdByPath.filter { live.contains($0.key) }
-        titleByPath = titleByPath.filter { live.contains($0.key) }
-        titleScanned = titleScanned.filter { live.contains($0) }
+        offsets = offsets.filter { live[$0.key] != nil }
+        cwdByPath = cwdByPath.filter { live[$0.key] != nil }
+        titleByPath = titleByPath.filter { live[$0.key] != nil }
+        titleScanned = titleScanned.filter { live[$0] != nil }
     }
     private var titleByPath: [String: String] = [:]  // session file → chat title (customTitle/aiTitle)
     private var customTitled: Set<String> = []       // paths with a user-set customTitle (authoritative)
@@ -217,7 +216,6 @@ final class LiveActivity: ObservableObject {
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        projectsDir = home.appendingPathComponent(".claude/projects")
         storeURL = home.appendingPathComponent(".config/burndown/chart-history.json")
         iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         isoNoFrac = ISO8601DateFormatter(); isoNoFrac.formatOptions = [.withInternetDateTime]
@@ -297,10 +295,10 @@ final class LiveActivity: ObservableObject {
         if Date().timeIntervalSince(lastDemoBurn) > 4 { lastDemoBurn = Date(); recordBurn() }
     }
 
-    // Tailing 600+ session files means each scan stats the whole tree, so a fixed fast cadence
-    // pegs a core for nothing when idle. Instead: baseline once, then self-reschedule - stay
-    // responsive (2s) while tokens are flowing, back off (5s) when quiet. Burn is still caught
-    // within one idle tick, and idle CPU drops ~4x versus the old fixed 1.2s.
+    // Baseline once, then self-reschedule: stay responsive (2s) while tokens are flowing, back off
+    // (8s) when quiet. Burn is still caught within one idle tick. The list of files and their
+    // sizes comes from the shared LogIndex, which is told about changes instead of walking
+    // thousands of session files on every tick.
     static let scanActive: TimeInterval = 2.0
     static let scanIdle: TimeInterval = 8.0
     // Byte needles: we scan the appended bytes for these before ever bridging a line to a Swift
@@ -310,7 +308,7 @@ final class LiveActivity: ObservableObject {
 
     func start() {
         stop()
-        q.async { [weak self] in self?.scan(prime: true) }   // baseline offsets; don't count history
+        requestScan(prime: true)   // baseline offsets; don't count history
         scheduleScan(after: Self.scanActive)
     }
 
@@ -318,45 +316,103 @@ final class LiveActivity: ObservableObject {
         timer?.invalidate()
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             guard let self else { return }
-            self.q.async { self.scan(prime: false) }
+            self.requestScan(prime: false)
             self.scheduleScan(after: self.active ? Self.scanActive : Self.scanIdle)
         }
         RunLoop.main.add(t, forMode: .common); timer = t
     }
 
+    /// True from the moment a scan is handed to `q` until it has finished. Main thread only.
+    private var scanPending = false
+    /// A baseline that was asked for while another scan was still out. Main thread only.
+    private var primeWaiting = false
+
+    /// Hand one scan to the queue, unless one is already waiting or running.
+    ///
+    /// The timer used to queue a scan every two seconds whether or not the last one had finished.
+    /// When macOS throttles the app in the background a scan can take longer than that, and then
+    /// they pile up: each one in the pile walked the whole log tree, and because the queue never
+    /// went idle, the temporary objects of every scan stayed alive until the pile cleared. macOS
+    /// recorded that twice on the owner's Mac (over 50% CPU for minutes while memory climbed by
+    /// gigabytes; BACKLOG.md has the reports). A scan that is skipped loses nothing: the next one
+    /// reads everything appended since the last one that ran.
+    private func requestScan(prime: Bool) {
+        if scanPending {
+            if prime { primeWaiting = true }   // a baseline must not be dropped; run it next
+            return
+        }
+        scanPending = true
+        q.async { [weak self] in
+            // A pool of its own: a dispatch queue only empties its pool when it goes idle.
+            autoreleasepool { self?.scan(prime: prime) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.scanPending = false
+                if self.primeWaiting { self.primeWaiting = false; self.requestScan(prime: true) }
+            }
+        }
+    }
+
     func stop() { timer?.invalidate(); timer = nil }
+
+    /// The LogIndex generation the last scan worked through (nil before the first scan).
+    private var scannedGeneration: UInt64?
 
     // Runs on `q` (serial) - `offsets`/`events` are only ever touched here.
     private func scan(prime: Bool) {
-        let fm = FileManager.default
         let now = Date()
         let cutoff = now.addingTimeInterval(-180)   // ignore files untouched in the last 3 min
         var newTokens = 0
-        guard let walker = fm.enumerator(at: projectsDir,
-                                         includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                                         options: [.skipsHiddenFiles]) else { return }
-        var seenPaths = Set<String>()
-        for case let url as URL in walker {
-            guard url.pathExtension == "jsonl" else { continue }
-            seenPaths.insert(url.path)
-            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            let known = offsets[url.path] != nil
-            if let mod = vals?.contentModificationDate, mod < cutoff, known { continue }
-            let size = UInt64(vals?.fileSize ?? 0)
-            guard let off = offsets[url.path] else { offsets[url.path] = size; continue }  // first sight → baseline
-            guard size > off else { if size < off { offsets[url.path] = size }; continue }
-            guard let h = try? FileHandle(forReadingFrom: url) else { offsets[url.path] = size; continue }
+        // The index says which logs changed since the last scan (appeared, vanished, grew or were
+        // touched), and only those are looked at. Every other file is exactly where the last scan
+        // left it. This used to go through every log on the Mac whenever any one of them changed,
+        // which while a chat runs is every scan. A baseline, and a first scan, look at them all.
+        // The rate still has to be worked out below even when nothing changed, because it falls
+        // as the last minute's tokens age out.
+        let index = LogIndex.shared.listing(changedSince: prime ? nil : scannedGeneration, now: now)
+        scannedGeneration = index.generation
+        var vanished: [String] = []
+        let files: [(path: String, st: LogStat)]
+        if let changed = index.changed {
+            files = changed.compactMap { path in
+                guard let st = index.files[path] else { vanished.append(path); return nil }
+                return (path, st)
+            }
+        } else {
+            files = index.files.map { ($0.key, $0.value) }
+        }
+        for (path, st) in files { autoreleasepool {
+            guard let off = offsets[path] else { offsets[path] = st.size; return }  // first sight → baseline
+            if st.mod < cutoff { return }
+            // The read below runs to the real end of the file, which can be past the size the
+            // index had, so the place it stopped can be ahead of the index for a moment. Only a
+            // file that is really shorter now was cut back (LogTail has the rule).
+            switch LogTail.plan(offset: off, listed: st.size, actual: { LogIndex.stat(path)?.size }) {
+            case .nothing: return
+            case .startOver(let at): offsets[path] = at; return
+            case .read: break
+            }
+            let url = URL(fileURLWithPath: path)
+            // A log that cannot be opened just now is read the next time it changes. Moving the
+            // offset past it here would drop those tokens from the live rate for good.
+            guard let h = try? FileHandle(forReadingFrom: url) else { return }
             try? h.seek(toOffset: off)
-            let data = h.readDataToEndOfFile(); try? h.close()
-            offsets[url.path] = size
-            guard !prime else { continue }
+            let tail = h.readDataToEndOfFile(); try? h.close()
+            // Count what was read, up to the last complete line, and remember exactly that much.
+            // The offset used to be set to the size from the index, taken a moment earlier: lines
+            // that landed between that moment and the read were counted now and read again by the
+            // next scan, and a half-written last line was skipped and never counted at all.
+            let whole = LogTail.completeLength(tail)
+            offsets[path] = off + UInt64(whole)
+            guard !prime, whole > 0 else { return }
+            let data = tail.prefix(whole)
             // Chat title: if this file never showed us a title (it usually appears near the start,
             // before we began tailing), scan its head once.
-            if titleByPath[url.path] == nil, !titleScanned.contains(url.path) {
-                titleScanned.insert(url.path)
+            if titleByPath[path] == nil, !titleScanned.contains(path) {
+                titleScanned.insert(path)
                 if let h2 = try? FileHandle(forReadingFrom: url) {
                     let head = h2.readData(ofLength: 96_000); try? h2.close()
-                    if let headText = String(data: head, encoding: .utf8) { harvestTitles(from: headText, path: url.path) }
+                    if let headText = String(data: head, encoding: .utf8) { harvestTitles(from: headText, path: path) }
                 }
             }
             // Process the appended bytes WITHOUT bridging the whole (possibly huge) delta to a Swift
@@ -367,14 +423,14 @@ final class LiveActivity: ObservableObject {
                 let hasUsage = lineData.range(of: Self.usageNeedle) != nil
                 let hasTitle = !hasUsage && lineData.range(of: Self.titleNeedle) != nil
                 guard hasUsage || hasTitle, let line = String(data: lineData, encoding: .utf8) else { continue }
-                if hasTitle { harvestTitles(from: line, path: url.path) }
+                if hasTitle { harvestTitles(from: line, path: path) }
                 guard hasUsage,
                       let d = line.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                       let msg = obj["message"] as? [String: Any],
                       let usage = msg["usage"] as? [String: Any] else { continue }
                 // Remember this session's real cwd → proper, full stream names.
-                if let cwd = obj["cwd"] as? String, !cwd.isEmpty { self.cwdByPath[url.path] = cwd }
+                if let cwd = obj["cwd"] as? String, !cwd.isEmpty { self.cwdByPath[path] = cwd }
                 let ts = (obj["timestamp"] as? String).flatMap { fastISO8601Date($0) ?? self.iso.date(from: $0) ?? self.isoNoFrac.date(from: $0) } ?? now
                 let cc = usage["cache_creation"] as? [String: Any]
                 let totalCreate = (usage["cache_creation_input_tokens"] as? Int) ?? 0
@@ -382,10 +438,16 @@ final class LiveActivity: ObservableObject {
                         + ((usage["output_tokens"] as? Int) ?? 0)
                         + ((cc?["ephemeral_5m_input_tokens"] as? Int) ?? (cc == nil ? totalCreate : 0))
                         + ((cc?["ephemeral_1h_input_tokens"] as? Int) ?? 0)
-                if tok > 0 { self.events.append((ts, tok, url.path)); newTokens += tok }
+                if tok > 0 { self.events.append((ts, tok, path)); newTokens += tok }
+            }
+        } }
+        if index.changed == nil {
+            pruneVanishedFiles(index.files)
+        } else {
+            for path in vanished {
+                offsets[path] = nil; cwdByPath[path] = nil; titleByPath[path] = nil; titleScanned.remove(path)
             }
         }
-        pruneVanishedFiles(seenPaths)
         events.removeAll { $0.ts < now.addingTimeInterval(-120) }
         let recent60 = now.addingTimeInterval(-60)
         let sum60 = events.reduce(0) { $0 + ($1.ts >= recent60 ? $1.tok : 0) }

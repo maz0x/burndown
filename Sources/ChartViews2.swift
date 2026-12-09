@@ -283,7 +283,7 @@ struct TopChatsChart: View {
         // cannot collide however long the name is.
         return VStack(alignment: .leading, spacing: 5) {
             if rows.isEmpty {
-                chartPlaceholder("No chat activity in this window", p)
+                chartPlaceholder(ctx.emptyText("No chat activity in this window"), p)
             } else {
                 // The name owns a line to itself, edge to edge.
                 //
@@ -463,7 +463,7 @@ struct ShareSplitChart: View {
         }
         return VStack(alignment: .leading, spacing: 5) {
             if shown.isEmpty {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 // One proportional bar: the whole window is the bar, each slice is a share of it.
                 GeometryReader { g in
@@ -540,7 +540,7 @@ struct WeekdayProfileChart: View {
         let busiest = rows.max { $0.v < $1.v }
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No usage in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(rows) { r in
@@ -591,7 +591,7 @@ struct DailyTokensChart: View {
         let avg = active.isEmpty ? 0 : active.reduce(0) { $0 + $1.v } / Double(active.count)
         return VStack(alignment: .leading, spacing: 5) {
             if peak == 0 {
-                chartPlaceholder("No usage in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(rows) { r in
@@ -642,7 +642,7 @@ struct SessionBlocksChart: View {
         let avg = shown.isEmpty ? 0 : shown.reduce(0) { $0 + $1.tokens } / Double(shown.count)
         return VStack(alignment: .leading, spacing: 5) {
             if shown.isEmpty {
-                chartPlaceholder("No session blocks in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No session blocks in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     // Explicit bounds: block ids form a continuous numeric scale, where BarMark has no
@@ -720,7 +720,7 @@ struct CompositionChart: View {
         }
         return VStack(alignment: .leading, spacing: 5) {
             if grand == 0 {
-                chartPlaceholder("No usage in this window", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No usage in this window"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(rects) { r in
@@ -787,7 +787,7 @@ struct MonthCostChart: View {
         let top = max(projected, total) * 1.1
         return VStack(alignment: .leading, spacing: 5) {
             if total == 0 {
-                chartPlaceholder("No spend in the last \(ctx.days) days", p, height: ctx.plotH)
+                chartPlaceholder(ctx.emptyText("No spend in the last \(ctx.days) days"), p, height: ctx.plotH)
             } else {
                 Chart {
                     ForEach(pts) { c in

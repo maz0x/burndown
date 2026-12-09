@@ -33,7 +33,13 @@ func priceFor(model: String) -> Price {
 /// Estimated USD cost of one usage record: each token bucket priced at its model's rate, with cache
 /// writes at 1.25× / 2× the input rate and cache reads at 0.1×.
 func tokenCost(model: String, input: Int, output: Int, cache5m: Int, cache1h: Int, cacheRead: Int) -> Double {
-    let p = priceFor(model: model)
+    tokenCost(price: priceFor(model: model), input: input, output: output,
+              cache5m: cache5m, cache1h: cache1h, cacheRead: cacheRead)
+}
+
+/// The same sum for a price already looked up. A loop over many records of a few models can find
+/// each model's price once and still add up exactly what `tokenCost(model:)` would.
+func tokenCost(price p: Price, input: Int, output: Int, cache5m: Int, cache1h: Int, cacheRead: Int) -> Double {
     return Double(input) / 1_000_000 * p.input
          + Double(output) / 1_000_000 * p.output
          + Double(cache5m) / 1_000_000 * (p.input * 1.25)

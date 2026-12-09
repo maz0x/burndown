@@ -54,7 +54,7 @@ func qaSettingsPaneHeight(_ t: SettingsTab) -> CGFloat {
     }
 }
 
-struct Palette {
+struct Palette: Equatable {
     var bg, ink, sub, faint, track, divider, live, session, weekly, warning, overLimit, raisedBg: Color
     /// The hero hues, deepened enough to be READ rather than only seen.
     ///
@@ -507,6 +507,7 @@ struct DetailCard: View {
         return out
     }
     var records: [UsageRecord] = []      // per-call records (burn-chart spike attribution)
+    var historyLoading = false           // the first history read is still running (see UsageEngine)
     var apiSpend: APISpend = APISpend()  // developer-API spend (separate account); popover line only when configured
     var onRefresh: () -> Void = {}
     var onSignIn: () -> Void = {}         // sign-in card + re-auth banner action
@@ -884,7 +885,8 @@ struct DetailCard: View {
                      chartDays: settings.chartDays, modelLimits: snapshot.modelLimits,
                      chartHover: settings.chartHover,
                      plotH: kChartH + CardResize.clampB(settings.cardChartBoost),
-                     truncation: settings.chatTruncation, records: records, explain: settings.popoverExplain,
+                     truncation: settings.chatTruncation, records: records,
+                     historyLoading: historyLoading, explain: settings.popoverExplain,
                      sessionLimitAbsent: snapshot.sessionLimitAbsent,
                      hiddenSeries: Set(settings.hiddenUsageSeries),
                      onToggleSeries: { key in
@@ -1518,6 +1520,7 @@ struct MonitorChart: View {
     var plotH: CGFloat = kChartH   // per-chart plot height (base + the corner grip's vertical boost)
     var truncation: ChatTruncation = .middle
     var records: [UsageRecord] = []   // per-call usage records (spike attribution on hover)
+    var historyLoading = false        // the first history read is still running (see UsageEngine)
     var explain = false               // self-explanation layer: each chart's blurb under its title
     /// Weekly-only plan: no session line, strip or title wording on the charts that would show one.
     var sessionLimitAbsent = false
@@ -1593,7 +1596,7 @@ struct MonitorChart: View {
         // normally would be the worst of both: SwiftUI would skip the body (see ChartBodyView's
         // Equatable) and the settle would render the OLD chart at the new size.
         let frozen = stretch(kind) != nil
-        return ChartCtx(burnSamples: live.burnSamples, usageSamples: live.usageSamples,
+        var c = ChartCtx(burnSamples: live.burnSamples, usageSamples: live.usageSamples,
                  weeklySamples: live.weeklySamples, records: records,
                  sessionPct: sessionPct, weeklyPct: weeklyPct,
                  sessionResetAt: sessionResetAt, sessionLimitAbsent: sessionLimitAbsent, weeklyResetAt: weeklyResetAt,
@@ -1615,6 +1618,8 @@ struct MonitorChart: View {
                  activeStreams: live.activeStreams.map { ($0.name, $0.project, $0.tok) },
                  truncation: truncation,
                  hiddenSeries: hiddenSeries, onToggleSeries: onToggleSeries)
+        c.historyLoading = historyLoading
+        return c
     }
 
     var body: some View {
@@ -5238,8 +5243,9 @@ struct MenuCard: View {
     }
     // The 7-day cost spark is O(records) with per-record price lookups; cache it so a card re-render
     // (the floating window redraws on every live update) does NOT recompute it every frame.
+    // What it was worked out from is kept beside it: see CostSparkKey.
     @State private var spark: [Double] = []
-    @State private var sparkKey = -1
+    @State private var sparkKey: CostSparkKey? = nil
 
     var body: some View {
         let p = Palette.of(scheme)
@@ -5278,7 +5284,7 @@ struct MenuCard: View {
                    refreshAnchor: engine.refreshAnchor, heartbeat: engine.heartbeat,
                    period: engine.refreshPeriod,
                    signedIn: engine.isSignedIn(), loading: !engine.ready,
-                   dailySpark: spark, records: engine.records,
+                   dailySpark: spark, records: engine.records, historyLoading: engine.historyLoading,
                    apiSpend: engine.apiSpend,
                    onRefresh: onRefresh, onSignIn: onSignIn, onOpenLogs: onOpenLogs)
             .frame(width: cw)
@@ -5392,9 +5398,11 @@ struct MenuCard: View {
                     radius: floating && settings.surfaceIsVisible ? 16 : 0)
             // Guard against a preference-change render loop: only update when the height really moved.
             .onPreferenceChange(ContentHeightKey.self) { let h = min(6000, max(80, $0)); if abs(h - natH) > 0.5 { natH = h; onHeight(h) } }
-            // Recompute the cost spark only when the record set actually grows (not every render).
-            .onChange(of: engine.records.count) { c in if c != sparkKey { sparkKey = c; spark = dailyCostSpark(engine.records) } }
-            .onAppear { if sparkKey != engine.records.count { sparkKey = engine.records.count; spark = dailyCostSpark(engine.records) } }
+            // Recompute the cost spark only when the record list changes or a new day begins (not
+            // every render). The key costs one look at the calendar per render; the bars cost a
+            // pass over every record.
+            .onChange(of: CostSparkKey(engine.records)) { k in if k != sparkKey { sparkKey = k; spark = dailyCostSpark(engine.records) } }
+            .onAppear { let k = CostSparkKey(engine.records); if k != sparkKey { sparkKey = k; spark = dailyCostSpark(engine.records) } }
             // Floating window actions live in a right-click menu (no overlaid pin button: the card is
             // reorderable, so any fixed corner would collide with whatever section sits there).
             .contextMenu {

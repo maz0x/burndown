@@ -113,5 +113,66 @@ do {
     check(fetches == [120], "after a 429 at 60s, the only fetch before 180s is the one at 120s (got \(fetches))")
 }
 
+print("a rejected refresh token is not posted again on every retry")
+check(!FetchSchedule.mayRetryRejectedRefresh(now: at(20), rejectedAt: at(0), forced: false),
+      "20s after the service rejected it: no (this is the bug: it used to be posted again)")
+check(!FetchSchedule.mayRetryRejectedRefresh(now: at(3599), rejectedAt: at(0), forced: false),
+      "just under an hour later: still no")
+check(FetchSchedule.mayRetryRejectedRefresh(now: at(3600), rejectedAt: at(0), forced: false),
+      "an hour later: one more try")
+check(FetchSchedule.mayRetryRejectedRefresh(now: at(20), rejectedAt: at(0), forced: true),
+      "a refresh asked for by hand tries at once")
+check(FetchSchedule.mayRetryRejectedRefresh(now: at(-5), rejectedAt: at(0), forced: false),
+      "a clock that moved backwards does not strand the token")
+do {
+    // The failed-fetch cadence: one retry every 20 seconds for an hour.
+    var posts = 0, t: TimeInterval = 20
+    while t < 3600 { if FetchSchedule.mayRetryRejectedRefresh(now: at(t), rejectedAt: at(0), forced: false) { posts += 1 }; t += 20 }
+    check(posts == 0, "179 retries in the hour after a rejection post the token 0 times (got \(posts))")
+}
+
+print("Claude Code's credential is not read again on every retry once it gave nothing")
+check(!FetchSchedule.mayRetryBootstrap(now: at(20), emptyAt: at(0), credentialChanged: false, forced: false),
+      "20s after it gave nothing: no (this is the bug: it used to launch the Keychain helper again)")
+check(!FetchSchedule.mayRetryBootstrap(now: at(299), emptyAt: at(0), credentialChanged: false, forced: false),
+      "just under five minutes later: still no")
+check(FetchSchedule.mayRetryBootstrap(now: at(300), emptyAt: at(0), credentialChanged: false, forced: false),
+      "five minutes later: look again")
+check(FetchSchedule.mayRetryBootstrap(now: at(20), emptyAt: at(0), credentialChanged: true, forced: false),
+      "its credential file was written since: look again at once")
+check(FetchSchedule.mayRetryBootstrap(now: at(20), emptyAt: at(0), credentialChanged: false, forced: true),
+      "a refresh asked for by hand looks at once")
+check(FetchSchedule.mayRetryBootstrap(now: at(-5), emptyAt: at(0), credentialChanged: false, forced: false),
+      "a clock that moved backwards does not strand it")
+do {
+    var reads = 0, t: TimeInterval = 20, emptyAt: TimeInterval = 0
+    while t <= 3600 {
+        if FetchSchedule.mayRetryBootstrap(now: at(t), emptyAt: at(emptyAt), credentialChanged: false, forced: false) { reads += 1; emptyAt = t }
+        t += 20
+    }
+    check(reads == 12, "180 retries in an hour read the credential 12 times, not 180 (got \(reads))")
+}
+
+print("\nopening the card with no sign-in in use looks for one again")
+check(FetchSchedule.mayLookAgain(now: at(20), lastLook: nil, noToken: true),
+      "no sign-in in use and the card is opened: look at once, five minutes or not")
+check(!FetchSchedule.mayLookAgain(now: at(20), lastLook: nil, noToken: false),
+      "the numbers are there, or missing for another reason: opening the card changes nothing")
+check(!FetchSchedule.mayLookAgain(now: at(25), lastLook: at(20), noToken: true),
+      "opened again five seconds later: not another look yet")
+check(FetchSchedule.mayLookAgain(now: at(30), lastLook: at(20), noToken: true),
+      "opened again ten seconds later: look again")
+check(FetchSchedule.mayLookAgain(now: at(10), lastLook: at(20), noToken: true),
+      "a clock that moved backwards does not strand it")
+do {
+    // Someone opening and closing the card every two seconds for a minute, with no sign-in.
+    var looks = 0, last: Date? = nil, t: TimeInterval = 0
+    while t < 60 {
+        if FetchSchedule.mayLookAgain(now: at(t), lastLook: last, noToken: true) { looks += 1; last = at(t) }
+        t += 2
+    }
+    check(looks == 6, "the card opened 30 times in a minute starts the helper 6 times, not 30 (got \(looks))")
+}
+
 print(failures == 0 ? "\nAll fetch-schedule tests passed." : "\n\(failures) fetch-schedule test(s) FAILED.")
 exit(failures == 0 ? 0 : 1)

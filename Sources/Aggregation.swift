@@ -10,20 +10,143 @@ import Foundation
 // each parsed ~/.claude log Entry into a UsageRecord and feeds these functions; the
 // aggregation never touches the log format directly.
 
+/// One shared copy of a piece of text, held as a single pointer.
+///
+/// A usage record names a model, a project and a chat. Held as three Strings that was 48 bytes
+/// of every record, and every copy of a record had to count three references up and down. The
+/// same few thousand texts are named by a few hundred thousand records, so each distinct text is
+/// kept once, for the life of the process, and a record holds a pointer to it: 8 bytes that
+/// copy like an integer.
+///
+/// Two handles are equal only when their texts are the same BYTES. That is stricter than
+/// String's `==`, which also calls two different spellings of one accented letter equal, and it
+/// is on purpose: `text` then hands back exactly the bytes that were put in, never the bytes of
+/// an equal-looking text met earlier. Nothing is ever removed. The texts are model names,
+/// project names and chat titles, so the table stays small.
+struct SharedText: Hashable, @unchecked Sendable {
+    private final class Box {
+        let text: String
+        init(_ text: String) { self.text = text }
+    }
+    /// The table's key: a String compared and hashed byte for byte.
+    private struct Exact: Hashable {
+        let text: String
+        /// The same answer as comparing the bytes one at a time, which is what this did, only faster:
+        /// texts of different lengths are told apart at once, and two native strings are compared
+        /// in one memcmp. A string that cannot lend its bytes in one piece still takes the slow way.
+        static func == (a: Exact, b: Exact) -> Bool {
+            let x = a.text.utf8, y = b.text.utf8
+            guard x.count == y.count else { return false }
+            let fast: Bool? = x.withContiguousStorageIfAvailable { xs in
+                y.withContiguousStorageIfAvailable { ys in
+                    xs.isEmpty || memcmp(xs.baseAddress!, ys.baseAddress!, xs.count) == 0
+                }
+            } ?? nil
+            return fast ?? x.elementsEqual(y)
+        }
+        func hash(into hasher: inout Hasher) {
+            let done: Void? = text.utf8.withContiguousStorageIfAvailable { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+            if done == nil { for byte in text.utf8 { hasher.combine(byte) } }
+        }
+    }
+    private static var table: [Exact: Unmanaged<Box>] = [:]
+    private static let lock = NSLock()
+
+    private let box: Unmanaged<Box>
+
+    init(_ text: String) {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        if let known = Self.table[Exact(text: text)] { box = known; return }
+        var own = text
+        own.makeContiguousUTF8()   // a native Swift string, not a bridged one that keeps a parsed log line alive
+        let made = Unmanaged.passRetained(Box(own))   // kept for good: see above
+        Self.table[Exact(text: own)] = made
+        box = made
+    }
+
+    var text: String { box._withUnsafeGuaranteedRef { $0.text } }
+
+    static func == (a: SharedText, b: SharedText) -> Bool { a.box.toOpaque() == b.box.toOpaque() }
+    func hash(into hasher: inout Hasher) { hasher.combine(box.toOpaque()) }
+}
+
 /// One normalized usage record (the smallest unit the rollups consume).
+///
+/// 72 bytes, and nothing in it is reference counted (it was 96 bytes holding three Strings). The
+/// app keeps one of these for every message in the kept history, and builds the whole list again
+/// whenever a log changes, so both the size and the cost of a copy are worth having small.
 struct UsageRecord {
     let date: Date
-    let model: String
-    /// Project / repo name (typically the last path component of the session cwd); "" if unknown.
-    var project: String   // resolved display name, not the encoded folder
-    /// Conversation / session log file name (per-chat attribution); defaults to "" so existing
-    /// call sites that do not pass it keep compiling.
-    var session: String = ""
+    let modelText: SharedText
+    var projectText: SharedText
+    var sessionText: SharedText
     let input: Int
     let output: Int
     let cache5m: Int
     let cache1h: Int
     let cacheRead: Int
+
+    var model: String { modelText.text }
+    /// Project / repo name (typically the last path component of the session cwd); "" if unknown.
+    var project: String {   // resolved display name, not the encoded folder
+        get { projectText.text }
+        set { projectText = SharedText(newValue) }
+    }
+    /// Conversation / session log file name (per-chat attribution); defaults to "" so existing
+    /// call sites that do not pass it keep compiling.
+    var session: String {
+        get { sessionText.text }
+        set { sessionText = SharedText(newValue) }
+    }
+
+    init(date: Date, model: String, project: String, session: String = "",
+         input: Int, output: Int, cache5m: Int, cache1h: Int, cacheRead: Int) {
+        self.init(date: date, model: SharedText(model), project: SharedText(project), session: SharedText(session),
+                  input: input, output: output, cache5m: cache5m, cache1h: cache1h, cacheRead: cacheRead)
+    }
+
+    /// For a caller that already holds the shared texts (one look-up per log, not one per record).
+    init(date: Date, model: SharedText, project: SharedText, session: SharedText,
+         input: Int, output: Int, cache5m: Int, cache1h: Int, cacheRead: Int) {
+        self.date = date
+        self.modelText = model; self.projectText = project; self.sessionText = session
+        self.input = input; self.output = output
+        self.cache5m = cache5m; self.cache1h = cache1h; self.cacheRead = cacheRead
+    }
+}
+
+/// One parsed usage line as a log's cache keeps it: 40 bytes.
+///
+/// The cache holds every line of every log in the kept history, copies included (a resumed chat
+/// repeats its earlier lines), so it is the largest thing the app keeps in memory. A line used
+/// to be kept as 112 bytes: five 64-bit counts, three Strings, its cost and its key. Here the
+/// counts are 32-bit, the model is a small number into a table the cache owns, the project and
+/// the chat are kept once per log, and the cost is worked out when the line is used (the same
+/// sum on the same numbers, so the same result).
+///
+/// A count that does not fit in 32 bits cannot be kept here. The initialiser hands back nil for
+/// such a line, and the cache then keeps its five counts beside the list instead
+/// (`PackedUsage.Wide`), so no number is ever cut short. Real logs never have one: a single message cannot hold four billion tokens.
+struct PackedUsage {
+    typealias Wide = (input: Int, output: Int, cache5m: Int, cache1h: Int, cacheRead: Int)
+    let ts: Date
+    let key: UInt64
+    let input, output, cache5m, cache1h, cacheRead: UInt32
+    let model: UInt32
+
+    /// nil when a count is negative or too large for 32 bits; the caller keeps those counts as `Wide`.
+    init?(ts: Date, key: UInt64, model: UInt32, _ w: Wide) {
+        guard let i = UInt32(exactly: w.input), let o = UInt32(exactly: w.output), let c5 = UInt32(exactly: w.cache5m),
+              let c1 = UInt32(exactly: w.cache1h), let cr = UInt32(exactly: w.cacheRead) else { return nil }
+        self.ts = ts; self.key = key; self.model = model
+        input = i; output = o; cache5m = c5; cache1h = c1; cacheRead = cr
+    }
+    /// The stand-in kept in the list for a line whose counts are held as `Wide`.
+    init(wideAt ts: Date, key: UInt64, model: UInt32) {
+        self.ts = ts; self.key = key; self.model = model
+        input = 0; output = 0; cache5m = 0; cache1h = 0; cacheRead = 0
+    }
+    var counts: Wide { (Int(input), Int(output), Int(cache5m), Int(cache1h), Int(cacheRead)) }
 }
 
 extension UsageRecord {
@@ -257,7 +380,42 @@ func recordsInWindow(_ records: [UsageRecord], since: Date, until: Date) -> [Usa
 
 /// Last-7-days cost as 7 values normalized to the busiest day (0…1), oldest first, today last.
 /// Powers the "This week" mini bar rhythm in the popover. Empty/quiet history → all zeros.
+///
+/// The card works this out again every time a record arrives while it is open, on the main
+/// thread. Asking the calendar which day each record belongs to cost about a second for a
+/// 90-day history (two calendar calls per record, each walking the time zone's rules), which was
+/// 40 percent of the open card's main thread while a chat was writing. The calendar is now asked
+/// once per DAY instead: the handful of days that can matter are looked up first, with the same
+/// two calls, and each record is then placed by comparing its time against those day edges.
+/// Records outside those days are skipped before their price is even looked up. The sums are
+/// added in the same order as before, so the result is the same to the last bit.
 func dailyCostSpark(_ records: [UsageRecord], now: Date = Date(), cal: Calendar = .current) -> [Double] {
+    guard let days = SparkDays(now: now, cal: cal) else { return dailyCostSparkByCalendar(records, now: now, cal: cal) }
+    var byDay = [Double](repeating: 0, count: 7)
+    // A week of records names a handful of models; each one's price is found once, not per record.
+    var prices: [String: Price] = [:]
+    for r in records {
+        let t = r.date.timeIntervalSinceReferenceDate
+        guard t >= days.oldest, t < days.newest else { continue }
+        // Newest day first: nearly every record that gets this far is from the last few days.
+        for c in days.cells where t >= c.lo {
+            if c.slot >= 0 {
+                let price: Price
+                if let known = prices[r.model] { price = known } else { price = priceFor(model: r.model); prices[r.model] = price }
+                byDay[c.slot] += tokenCost(price: price, input: r.input, output: r.output,
+                                           cache5m: r.cache5m, cache1h: r.cache1h, cacheRead: r.cacheRead)
+            }
+            break
+        }
+    }
+    let peak = byDay.max() ?? 0
+    return peak > 0 ? byDay.map { $0 / peak } : byDay
+}
+
+/// The reference: one calendar lookup per record. Kept as the definition of what the bars mean,
+/// as the fallback if a calendar ever hands back days that do not sit edge to edge, and so the
+/// tests can hold the fast path above against it.
+func dailyCostSparkByCalendar(_ records: [UsageRecord], now: Date = Date(), cal: Calendar = .current) -> [Double] {
     let today = cal.startOfDay(for: now)
     var byDay = [Double](repeating: 0, count: 7)
     for r in records {
@@ -268,6 +426,68 @@ func dailyCostSpark(_ records: [UsageRecord], now: Date = Date(), cal: Calendar 
     }
     let peak = byDay.max() ?? 0
     return peak > 0 ? byDay.map { $0 / peak } : byDay
+}
+
+/// What a set of seven-day cost bars was worked out from: the record list and the day the bars
+/// end on. The card keeps its bars and works them out again only when this changes.
+///
+/// The record list is told apart the way the charts tell it apart for their own roll-ups: by
+/// how many records it holds and by the first and the last one's time. The day is here because
+/// the bars end on today. Keyed on the number of records alone, as they were, a card opened in
+/// the morning after a night with no new record still drew bars that ended on yesterday, every
+/// day one place too far to the right, and a list replaced by another of the same length was
+/// not noticed either.
+struct CostSparkKey: Equatable {
+    let count: Int
+    let first: Date?
+    let last: Date?
+    let day: Date   // the start of the day the bars end on
+
+    init(_ records: [UsageRecord], now: Date = Date(), cal: Calendar = .current) {
+        count = records.count
+        first = records.first?.date
+        last = records.last?.date
+        day = cal.startOfDay(for: now)
+    }
+}
+
+/// The calendar days a seven-day spark can draw from, as plain time ranges.
+///
+/// Each cell is one calendar day [lo, hi) and the bar its records add to (or -1 for none). The
+/// bar is worked out by the very expression the reference uses, once per day, so a day that the
+/// calendar counts oddly (a zone whose clocks change at midnight) is counted the same odd way.
+/// The table runs from three days ahead to ten days back: beyond that the reference can only
+/// answer "not one of the seven", in either direction.
+struct SparkDays {
+    var cells: [(lo: Double, hi: Double, slot: Int)] = []   // newest day first, edge to edge
+    var oldest: Double { cells.last?.lo ?? 0 }
+    var newest: Double { cells.first?.hi ?? 0 }
+
+    init?(now: Date, cal: Calendar) {
+        let today = cal.startOfDay(for: now)
+        func cell(_ at: Date) -> (lo: Double, hi: Double, slot: Int)? {
+            guard let iv = cal.dateInterval(of: .day, for: at), iv.duration > 0 else { return nil }
+            let n = cal.dateComponents([.day], from: iv.start, to: today).day
+            let slot = n.map { $0 >= 0 && $0 < 7 ? 6 - $0 : -1 } ?? -1
+            return (iv.start.timeIntervalSinceReferenceDate, iv.end.timeIntervalSinceReferenceDate, slot)
+        }
+        guard let first = cell(today) else { return nil }
+        var ahead = [first]
+        for _ in 0..<3 {            // today's end is tomorrow's start, and so on
+            guard let c = cell(Date(timeIntervalSinceReferenceDate: ahead[ahead.count - 1].hi)) else { return nil }
+            ahead.append(c)
+        }
+        var back: [(lo: Double, hi: Double, slot: Int)] = []
+        var edge = first.lo
+        for _ in 0..<10 {           // one second before a day starts is the day before
+            guard let c = cell(Date(timeIntervalSinceReferenceDate: edge - 1)) else { return nil }
+            back.append(c); edge = c.lo
+        }
+        cells = ahead.reversed() + back
+        // Edge to edge, or not at all: a gap or an overlap would mean a record could be placed by
+        // its time differently from how the calendar would place it.
+        for i in 1..<cells.count where cells[i].hi != cells[i - 1].lo { return nil }
+    }
 }
 
 /// The project that ate the most tokens within ±halfWidth of `t` - powers the burn chart's

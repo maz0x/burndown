@@ -1,5 +1,83 @@
 # What's new in Burndown
 
+## 0.9.13
+
+Burndown was using more of the Mac than a menu bar app should while Claude was working. This
+release is about that, plus a few small fixes to what the card and the Insights window show.
+Everything else shows exactly what it did before, and we checked it record by record against the
+previous version.
+
+### Lighter on your Mac
+
+- **Far less processor time while a chat runs.** Every two seconds, Burndown listed every Claude
+  Code log file on the Mac, twice, and then added up the whole week again from the beginning.
+  With thousands of log files, that kept about a quarter of a processor core busy for as long as
+  a chat was running. Burndown now asks macOS to tell it which files changed, and redoes its
+  sums only when something did. Measured on a Mac with 5,900 log files and several chats
+  running: the previous version used about 15% of one processor core, and this one uses about 1%
+  to 4%, depending on how much Claude is writing. About half of what is left is redrawing the
+  menu bar item as the live rate moves.
+- **An open card no longer keeps the processor busy.** While the card was open, Burndown worked
+  out the seven-day cost bars again on every refresh by asking the calendar which day each
+  record in the history belonged to, about 160,000 of them, every two seconds while a chat was
+  writing. It now uses a short table of day boundaries, and it does not redraw a chart when
+  nothing in it has changed. Measured with the card open and three chats writing: the previous
+  version used between 56% and 72% of one processor core, and this one uses about 8%. With the
+  card open and nothing writing, it went from about 2% to 4% down to about 1.6%. The card looks
+  exactly as it did, which was checked pixel by pixel. Memory with the card open is as before:
+  it moves between about 150 MB and 430 MB while the charts redraw, because macOS itself uses
+  that memory to draw charts, and it returns to the usual level when the card closes.
+- **Less memory while it sits in the menu bar.** With the card closed, most of what Burndown
+  kept in memory was your usage history, and it was held twice. Both copies are now stored far
+  more compactly. Measured on the installed app with the card closed, one version after the
+  other on a Mac with 5,500 chats and 130,000 usage records in the last 90 days: it rested at
+  about 84 MB before this change and rests at about 53 to 66 MB after it. Both rise for a few
+  seconds now and then, to about 130 MB before and about 120 MB after. Every number Burndown
+  shows is the same as before. How much history is kept follows the Day span setting: in a test
+  copy set to 30 days instead of 90, the same Mac settled at about 41 MB.
+- **No more runaway memory in the background.** When macOS slowed Burndown down in the
+  background, its two-second checks could queue up faster than they finished, and memory grew
+  until the queue cleared. On one Mac, it reached 5.2 GB. A check now never starts while the
+  previous one is still running.
+- **Launching and the first Insights scan need less memory.** Large log files are read in pieces
+  instead of all at once. The peak at launch dropped from about 530 MB to between 150 and 210
+  MB. Launching straight into the Insights window, measured on the same copy of the logs, peaked
+  at about 1.3 GB before and about 520 MB now. Much of what is left there is macOS drawing the
+  charts.
+- **An old chat you rename is no longer read again every two seconds.** A log file that had been
+  touched in the last week, but whose usage was older than the history Burndown keeps, was read
+  in full on every refresh. It is now read once.
+- **An expired sign-in is no longer retried three times a minute.** When Burndown could not
+  renew the saved sign-in, it kept retrying the same expired one every 20 seconds. It now waits
+  (an hour for a sign-in the service has rejected, five minutes before looking at Claude Code's
+  again) and still tries at once when you sign in again or ask for a refresh yourself. Opening
+  Burndown's card also looks for Claude Code's sign-in again straight away.
+- **The live tokens-per-minute figure reads each line once.** When Claude wrote to a log at the
+  very moment Burndown was reading it, a few tokens could be counted twice in the live rate, or
+  a half-written line could be missed. Burndown now reads only complete lines and picks up the
+  rest on its next look. Totals were never affected.
+
+### Small fixes
+
+- **The Last 7 days bars move on at midnight.** After a night with no new usage, the bars on
+  the card still ended on yesterday until Claude was used again, so yesterday's usage sat in the
+  highlighted bar meant for today. They now follow the calendar.
+- **The card no longer says there is no usage while it is still reading.** For about a minute
+  after Burndown starts, the history charts on the card had nothing to draw yet and said "No
+  chat activity" or "No usage". They now say "Reading your usage history" until the first read
+  is done.
+- **Insights keeps its margins at larger text sizes.** In a narrow Insights window at 110% text
+  size or more, the export buttons at the bottom were wider than the window itself, and the
+  whole page lost its margins: the icons beside the advice lines were cut in half at the left
+  edge. The export columns now narrow to fit.
+- **The text size control in Insights no longer hides a number.** It floated over the top-right
+  corner of the window, so when the page was scrolled, it sat on top of the cost column, and one
+  row's dollar amount was always hidden behind it. It now sits in the Insights header and
+  scrolls away with the page.
+- **No more "Other 0" row in Insights.** Under Current session, a few log entries naming no
+  known model and carrying no usage showed up as an "Other" row reading 0. Rows with no usage
+  are now left out.
+
 ## 0.9.12
 
 This release comes out of an outside review of the whole app. Every finding was checked against

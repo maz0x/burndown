@@ -153,5 +153,89 @@ do {
     check(abs(opus + sonnet - 50) < 0.01, "and the lines still sum to the weekly reading")
 }
 
+// The week share looks each model's family up once per distinct name. This is the function as it
+// was before that, asking modelFamily about every record, kept here as the reference: the two must
+// agree to the bit on a long, mixed history.
+func modelWeekShareSeriesPerRecord(records: [UsageRecord], weeklyPct: Double,
+                                   weeklyResetAt: Date?, now: Date) -> [(label: String, samples: [TimedSample])] {
+    guard weeklyPct > 0 else { return [] }
+    let known = weeklyResetAt.flatMap { $0 > now ? $0 : nil }
+    let weekStart = known.map { $0.addingTimeInterval(-7 * 86_400) } ?? now.addingTimeInterval(-7 * 86_400)
+    var rows: [UsageRecord] = []
+    for r in records where r.date >= weekStart && r.date <= now && modelFamily(r.model) != "Other" { rows.append(r) }
+    rows.sort { $0.date < $1.date }
+    let grand = rows.reduce(0) { $0 + $1.burnTokens }
+    guard grand > 0 else { return [] }
+    let k = weeklyPct / Double(grand)
+    var running: [String: Int] = [:]
+    var series: [String: [TimedSample]] = [:]
+    var families: [String] = []
+    for r in rows {
+        let fam = modelFamily(r.model)
+        if series[fam] == nil {
+            series[fam] = [TimedSample(t: weekStart, v: 0),
+                           TimedSample(t: max(weekStart, r.date.addingTimeInterval(-1)), v: 0)]
+            families.append(fam)
+        }
+        running[fam, default: 0] += r.burnTokens
+        series[fam]?.append(TimedSample(t: r.date, v: Double(running[fam] ?? 0) * k))
+    }
+    for fam in families { series[fam]?.append(TimedSample(t: now, v: Double(running[fam] ?? 0) * k)) }
+    return families.map { (label: $0, samples: series[$0] ?? []) }
+        .filter { ($0.samples.last?.v ?? 0) >= 0.005 }
+        .sorted { ($0.samples.last?.v ?? 0) > ($1.samples.last?.v ?? 0) }
+}
+
+print("week share, family looked up once per model:")
+do {
+    let now = Date(timeIntervalSince1970: 1_796_000_000)
+    // Names in the mixed spellings real logs carry, two with no known family, and every record at
+    // its own second so the order after sorting is the same whichever way the family is found.
+    let models = ["claude-opus-4-8", "claude-opus-5", "Claude-Opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5-20261101",
+                  "claude-haiku-5-5", "claude-fable-5", "claude-fable-5-2", "CLAUDE-FABLE-5-2", "<synthetic>", "gpt-x", ""]
+    var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next() -> UInt64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed }
+    var recs: [UsageRecord] = []
+    recs.reserveCapacity(162_000)
+    for i in 0..<162_000 {
+        // Spread over 35 days in a scrambled order, the way a history merged file by file arrives.
+        let slot = (i &* 7_919) % 162_000
+        let ago = Double(slot) * (35.0 * 86_400 / 162_000) + 0.25
+        recs.append(UsageRecord(date: now.addingTimeInterval(-ago), model: models[Int(next() % UInt64(models.count))],
+                                project: "p\(i % 7)", session: "s\(i % 301)",
+                                input: Int(next() % 4_000), output: Int(next() % 2_000),
+                                cache5m: Int(next() % 9_000), cache1h: Int(next() % 500), cacheRead: Int(next() % 90_000)))
+    }
+    func same(_ a: [(label: String, samples: [TimedSample])], _ b: [(label: String, samples: [TimedSample])]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            guard x.label == y.label, x.samples.count == y.samples.count else { return false }
+            for (p, q) in zip(x.samples, y.samples) where p.t != q.t || p.v.bitPattern != q.v.bitPattern { return false }
+        }
+        return true
+    }
+    let resets: [Date?] = [now.addingTimeInterval(3 * 86_400), now.addingTimeInterval(60), nil, now.addingTimeInterval(-86_400)]
+    var agree = true
+    var lines = 0
+    for reset in resets {
+        let a = modelWeekShareSeries(records: recs, weeklyPct: 63.5, weeklyResetAt: reset, now: now)
+        let b = modelWeekShareSeriesPerRecord(records: recs, weeklyPct: 63.5, weeklyResetAt: reset, now: now)
+        if !same(a, b) { agree = false }
+        lines = max(lines, a.count)
+    }
+    check(agree, "162,000 mixed records, four reset times: the same lines, to the bit")
+    check(lines == 4, "and all four families get a line (Opus, Sonnet, Haiku, Fable), none for unknown names")
+    check(same(modelWeekShareSeries(records: [], weeklyPct: 50, weeklyResetAt: nil, now: now),
+               modelWeekShareSeriesPerRecord(records: [], weeklyPct: 50, weeklyResetAt: nil, now: now)), "no records: both empty")
+    let t0 = Date()
+    for _ in 0..<5 { _ = modelWeekShareSeriesPerRecord(records: recs, weeklyPct: 63.5, weeklyResetAt: resets[0], now: now) }
+    let t1 = Date()
+    for _ in 0..<5 { _ = modelWeekShareSeries(records: recs, weeklyPct: 63.5, weeklyResetAt: resets[0], now: now) }
+    let t2 = Date()
+    let slow = t1.timeIntervalSince(t0) / 5 * 1000, fast = t2.timeIntervalSince(t1) / 5 * 1000
+    print(String(format: "  note 162000 records: per record %.1f ms, once per model %.1f ms", slow, fast))
+    check(fast < slow, "and it is quicker")
+}
+
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)
